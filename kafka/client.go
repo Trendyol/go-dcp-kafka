@@ -61,7 +61,7 @@ func newTLSContent(
 	if rootCAPath != "" {
 		caCert, err := os.ReadFile(os.ExpandEnv(rootCAPath))
 		if err != nil {
-			logger.Log.Error("an error occurred while reading ca.pem file! Error: %s", err.Error())
+			logger.Log.Error("an error occurred while reading ca.pem file", "error", err)
 			return nil, err
 		}
 		caCertPool.AppendCertsFromPEM(caCert)
@@ -71,7 +71,7 @@ func newTLSContent(
 	if interCAPath != "" {
 		intCert, err := os.ReadFile(os.ExpandEnv(interCAPath))
 		if err != nil {
-			logger.Log.Error("an error occurred while reading int.pem file! Error: %s", err.Error())
+			logger.Log.Error("an error occurred while reading int.pem file", "error", err)
 			return nil, err
 		}
 		caCertPool.AppendCertsFromPEM(intCert)
@@ -90,7 +90,7 @@ func newTLSContent(
 
 	if certCount == 0 {
 		err := errors.New("certPool is empty")
-		logger.Log.Error("an error occurred while creating tls content! Error: %s", err.Error())
+		logger.Log.Error("an error occurred while creating tls content", "error", err)
 		return nil, err
 	}
 
@@ -301,7 +301,7 @@ func NewClient(config *config.Connector) Client {
 			config.Kafka.InterCA,
 		)
 		if err != nil {
-			logger.Log.Error("error while creating new tls content, err: %v", err)
+			logger.Log.Error("error while creating new tls content", "error", err)
 			panic(err)
 		}
 

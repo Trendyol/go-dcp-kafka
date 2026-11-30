@@ -61,7 +61,7 @@ func (k *Kafka) GetBalancer() kafka.Balancer {
 		return kafka.Murmur2Balancer{}
 	default:
 		err := errors.New("invalid kafka balancer method, given: " + k.Balancer)
-		logger.Log.Error("error while get kafka balancer, err: %v", err)
+		logger.Log.Error("error while get kafka balancer", "error", err)
 		panic(err)
 	}
 }
@@ -69,7 +69,7 @@ func (k *Kafka) GetBalancer() kafka.Balancer {
 func (k *Kafka) GetCompression() int8 {
 	if k.Compression < 0 || k.Compression > 4 {
 		err := errors.New("invalid kafka compression method, given: " + strconv.Itoa(int(k.Compression)))
-		logger.Log.Error("error while get kafka compression, err: %v", err)
+		logger.Log.Error("error while get kafka compression", "error", err)
 		panic(err)
 	}
 	return k.Compression
