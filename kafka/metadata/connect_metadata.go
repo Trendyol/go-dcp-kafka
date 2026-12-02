@@ -151,7 +151,7 @@ func (s *connectMetadata) Load( //nolint:funlen
 			}
 
 			if err := consumer.Close(); err != nil {
-				logger.Log.Error("failed to close consumer %v", err)
+				logger.Log.Error("failed to close consumer", "error", err)
 			}
 
 			wg.Done()
@@ -170,12 +170,12 @@ func (s *connectMetadata) Load( //nolint:funlen
 
 			err := jsoniter.Unmarshal(m.Key, &key)
 			if err != nil {
-				logger.Log.Warn("connect metadata key unmarshall error: %v", err)
+				logger.Log.Warn("connect metadata key unmarshall error", "error", err)
 			}
 
 			err = jsoniter.Unmarshal(m.Value, &value)
 			if err != nil {
-				logger.Log.Warn("connect metadata value unmarshall error: %v", err)
+				logger.Log.Warn("connect metadata value unmarshall error", "error", err)
 			}
 
 			if len(key)%2 != 0 {
@@ -184,12 +184,12 @@ func (s *connectMetadata) Load( //nolint:funlen
 
 			for i := 0; i < len(key); i += 2 {
 				if !key[i].IsString {
-					logger.Log.Warn("connect metadata key index = %d need to be string", i)
+					logger.Log.Warn("connect metadata key index need to be string", "index", i)
 					continue
 				}
 
 				if key[i+1].IsString {
-					logger.Log.Warn("connect metadata key index = %d does not need to be string", i)
+					logger.Log.Warn("connect metadata key index does not need to be string", "index", i)
 					continue
 				}
 
@@ -197,7 +197,7 @@ func (s *connectMetadata) Load( //nolint:funlen
 					var errParse error
 					vbID64, errParse := strconv.ParseUint(key[i+1].DataVal.Partition, 10, 16)
 					if errParse != nil {
-						logger.Log.Error("connect metadata key partition parse error: %v", errParse)
+						logger.Log.Error("connect metadata key partition parse error", "error", errParse)
 						panic(errParse)
 					}
 					vbID = uint16(vbID64)

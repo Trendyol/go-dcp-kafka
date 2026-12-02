@@ -88,7 +88,7 @@ func (s *kafkaMetadata) Load( //nolint:funlen
 			}
 
 			if err := consumer.Close(); err != nil {
-				logger.Log.Error("failed to close consumer %v", err)
+				logger.Log.Error("failed to close consumer", "error", err)
 			}
 
 			wg.Done()
@@ -143,13 +143,13 @@ func NewKafkaMetadata(
 		topic = kafkaMetadataConfig["topic"]
 	} else {
 		err := errors.New("topic is not defined")
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
 	if topic == "" {
 		err := errors.New("topic is empty")
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
@@ -161,7 +161,7 @@ func NewKafkaMetadata(
 
 	if partition == 0 {
 		err := errors.New("partition is 0")
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
@@ -173,7 +173,7 @@ func NewKafkaMetadata(
 
 	if replicationFactor == 0 {
 		err := errors.New("replicationFactor is 0")
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
@@ -187,13 +187,13 @@ func NewKafkaMetadata(
 	err := kafkaClient.CreateCompactedTopic(topic, partition, replicationFactor)
 
 	if err != nil && !errors.Is(err, kafka.TopicAlreadyExists) {
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
 	err = kafkaClient.CheckTopicIsCompacted(metadata.topic)
 	if err != nil {
-		logger.Log.Error("error while kafka metadata, err: %v", err)
+		logger.Log.Error("error while kafka metadata", "error", err)
 		panic(err)
 	}
 
@@ -204,7 +204,7 @@ func getCheckpointID(vbID uint16, groupName string) []byte {
 	// _connector:cbgo:groupName:stdout-listener:checkpoint:vbId
 	if strings.Contains(groupName, ".") {
 		err := errors.New("unsupported group name includes dot")
-		logger.Log.Error("error while get checkpoint id, err: %v", err)
+		logger.Log.Error("error while get checkpoint id", "error", err)
 		panic(err)
 	}
 	return []byte(helpers.Prefix + groupName + ":checkpoint:" + strconv.Itoa(int(vbID)))
@@ -214,13 +214,13 @@ func getVbIdFromCheckpointId(checkpointId string) uint16 {
 	parts := strings.Split(checkpointId, ":")
 	if len(parts) != 6 {
 		err := errors.New("invalid checkpoint id")
-		logger.Log.Error("error while get checkpoint id, err: %v", err)
+		logger.Log.Error("error while get checkpoint id", "error", err)
 		panic(err)
 	}
 
 	vbId, err := strconv.ParseUint(parts[5], 10, 16)
 	if err != nil {
-		logger.Log.Error("error while get checkpoint id, err: %v", err)
+		logger.Log.Error("error while get checkpoint id", "error", err)
 		panic(err)
 	}
 

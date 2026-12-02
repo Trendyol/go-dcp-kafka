@@ -19,6 +19,8 @@ import (
 	"github.com/segmentio/kafka-go/sasl/scram"
 )
 
+const cleanupPolicyConfigName = "cleanup.policy"
+
 type Client interface {
 	GetEndOffsets(topic string, partitions []int) ([]kafka.PartitionOffsets, error)
 	GetPartitions(topic string) ([]int, error)
@@ -61,7 +63,7 @@ func newTLSContent(
 	if rootCAPath != "" {
 		caCert, err := os.ReadFile(os.ExpandEnv(rootCAPath))
 		if err != nil {
-			logger.Log.Error("an error occurred while reading ca.pem file! Error: %s", err.Error())
+			logger.Log.Error("an error occurred while reading ca.pem file", "error", err)
 			return nil, err
 		}
 		caCertPool.AppendCertsFromPEM(caCert)
@@ -71,7 +73,7 @@ func newTLSContent(
 	if interCAPath != "" {
 		intCert, err := os.ReadFile(os.ExpandEnv(interCAPath))
 		if err != nil {
-			logger.Log.Error("an error occurred while reading int.pem file! Error: %s", err.Error())
+			logger.Log.Error("an error occurred while reading int.pem file", "error", err)
 			return nil, err
 		}
 		caCertPool.AppendCertsFromPEM(intCert)
@@ -90,7 +92,7 @@ func newTLSContent(
 
 	if certCount == 0 {
 		err := errors.New("certPool is empty")
-		logger.Log.Error("an error occurred while creating tls content! Error: %s", err.Error())
+		logger.Log.Error("an error occurred while creating tls content", "error", err)
 		return nil, err
 	}
 
@@ -132,7 +134,7 @@ func (c *client) CheckTopicIsCompacted(topic string) error {
 			{
 				ResourceType: kafka.ResourceTypeTopic,
 				ResourceName: topic,
-				ConfigNames:  []string{"cleanup.policy"},
+				ConfigNames:  []string{cleanupPolicyConfigName},
 			},
 		},
 		IncludeSynonyms:      false,
@@ -149,7 +151,7 @@ func (c *client) CheckTopicIsCompacted(topic string) error {
 
 		if resource.ResourceType == int8(kafka.ResourceTypeTopic) {
 			for _, entity := range resource.ConfigEntries {
-				if entity.ConfigName == "cleanup.policy" && entity.ConfigValue == "compact" {
+				if entity.ConfigName == cleanupPolicyConfigName && entity.ConfigValue == "compact" {
 					return nil
 				}
 			}
@@ -240,7 +242,7 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 				NumPartitions:     partition,
 				ReplicationFactor: replicationFactor,
 				ConfigEntries: []kafka.ConfigEntry{{
-					ConfigName:  "cleanup.policy",
+					ConfigName:  cleanupPolicyConfigName,
 					ConfigValue: "compact",
 				}, {
 					ConfigName:  "min.insync.replicas",
@@ -301,7 +303,7 @@ func NewClient(config *config.Connector) Client {
 			config.Kafka.InterCA,
 		)
 		if err != nil {
-			logger.Log.Error("error while creating new tls content, err: %v", err)
+			logger.Log.Error("error while creating new tls content", "error", err)
 			panic(err)
 		}
 

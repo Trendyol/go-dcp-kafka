@@ -25,7 +25,7 @@ func (r *RejectionLogSinkResponseHandler) OnInit(ctx *SinkResponseHandlerInitCon
 
 	err := r.KafkaClient.CheckTopics([]string{r.Topic})
 	if err != nil {
-		logger.Log.Error("error while rejection topic exist request, err: %v", err)
+		logger.Log.Error("error while rejection topic exist request", "error", err)
 		panic(err)
 	}
 }
@@ -36,7 +36,7 @@ func (r *RejectionLogSinkResponseHandler) OnSuccess(_ *SinkResponseHandlerContex
 func (r *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerContext) {
 	rejectionLog := r.buildRejectionLog(ctx)
 	if err := r.publishToKafka(ctx, rejectionLog); err != nil {
-		logger.Log.Error("failed to publish rejection log, err: %v", err)
+		logger.Log.Error("failed to publish rejection log", "error", err)
 		panic(err)
 	}
 }

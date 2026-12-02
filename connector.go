@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -15,8 +16,6 @@ import (
 	dcpCouchbase "github.com/Trendyol/go-dcp/couchbase"
 
 	"github.com/Trendyol/go-dcp/helpers"
-
-	"github.com/sirupsen/logrus"
 
 	"github.com/Trendyol/go-dcp"
 
@@ -63,7 +62,7 @@ func (c *connector) Close() {
 	c.dcp.Close()
 	err := c.producer.Close()
 	if err != nil {
-		logger.Log.Error("error | %v", err)
+		logger.Log.Error("error while closing producer", "error", err)
 	}
 }
 
@@ -143,7 +142,7 @@ func (c *connector) getTopicName(collectionName string, messageTopic string) str
 			"there is no topic mapping for collection: %s on your configuration",
 			collectionName,
 		)
-		logger.Log.Error("error while get topic name, err: %v", err)
+		logger.Log.Error("error while get topic name", "error", err)
 		panic(err)
 	}
 	return topic
@@ -165,7 +164,7 @@ func newConnector(cfg any, mapper Mapper, sinkResponseHandler kafka.SinkResponse
 
 	dcpClient, err := dcp.NewDcp(&c.Dcp, connector.produce)
 	if err != nil {
-		logger.Log.Error("dcp error: %v", err)
+		logger.Log.Error("dcp error", "error", err)
 		return nil, err
 	}
 
@@ -197,7 +196,7 @@ func newConnector(cfg any, mapper Mapper, sinkResponseHandler kafka.SinkResponse
 
 	connector.producer, err = producer.NewProducer(kafkaClient, c, dcpClient.Commit, sinkResponseHandler, completionHandler)
 	if err != nil {
-		logger.Log.Error("kafka error: %v", err)
+		logger.Log.Error("kafka error", "error", err)
 		return nil, err
 	}
 
@@ -234,7 +233,7 @@ func createKafkaClient(cc *config.Connector) (kafka.Client, error) {
 
 	if !cc.Kafka.AllowAutoTopicCreation {
 		if err := kafkaClient.CheckTopics(topics); err != nil {
-			logger.Log.Error("collection topic mapping error: %v", err)
+			logger.Log.Error("collection topic mapping error", "error", err)
 			return nil, err
 		}
 	}
@@ -327,10 +326,8 @@ func (c *ConnectorBuilder) Build() (Connector, error) {
 	return newConnector(c.config, c.mapper, c.sinkResponseHandler, c.completionHandler, c.md, c.mdFunc)
 }
 
-func (c *ConnectorBuilder) SetLogger(l *logrus.Logger) *ConnectorBuilder {
-	logger.Log = &logger.Loggers{
-		Logrus: l,
-	}
+func (c *ConnectorBuilder) SetLogger(l *slog.Logger) *ConnectorBuilder {
+	logger.Set(l)
 	return c
 }
 
@@ -340,11 +337,11 @@ func printConfiguration(config config.Kafka) {
 
 	dst := &bytes.Buffer{}
 	if err := json.Compact(dst, configJSON); err != nil {
-		logger.Log.Error("error while print kafka configuration, err: %v", err)
+		logger.Log.Error("error while print kafka configuration", "error", err)
 		panic(err)
 	}
 
-	logger.Log.Info("using kafka config: %v", dst.String())
+	logger.Log.Info("using kafka config", "config", dst.String())
 }
 
 func (c *ConnectorBuilder) SetCompletionHandler(f func(messages []sKafka.Message, err error)) *ConnectorBuilder {

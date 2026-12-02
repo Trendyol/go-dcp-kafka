@@ -116,7 +116,7 @@ func (b *Batch) FlushMessages() {
 
 		if err != nil && b.sinkResponseHandler == nil {
 			err = fmt.Errorf("batch producer flush error %v", err)
-			logger.Log.Error("error while flush, err: %v", err)
+			logger.Log.Error("error while flush", "error", err)
 			panic(err)
 		}
 
@@ -132,7 +132,7 @@ func (b *Batch) FlushMessages() {
 				b.handleMessageTooLargeError(e)
 			default:
 				b.handleResponseError(e)
-				logger.Log.Error("batch producer flush default error %v", err)
+				logger.Log.Error("batch producer flush default error", "error", err)
 			}
 		}
 
