@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strings"
@@ -15,8 +16,6 @@ import (
 	dcpCouchbase "github.com/Trendyol/go-dcp/couchbase"
 
 	"github.com/Trendyol/go-dcp/helpers"
-
-	"github.com/rs/zerolog"
 
 	"github.com/Trendyol/go-dcp"
 
@@ -327,8 +326,8 @@ func (c *ConnectorBuilder) Build() (Connector, error) {
 	return newConnector(c.config, c.mapper, c.sinkResponseHandler, c.completionHandler, c.md, c.mdFunc)
 }
 
-func (c *ConnectorBuilder) SetLogger(zero zerolog.Logger) *ConnectorBuilder {
-	logger.Set(zero)
+func (c *ConnectorBuilder) SetLogger(l *slog.Logger) *ConnectorBuilder {
+	logger.Set(l)
 	return c
 }
 

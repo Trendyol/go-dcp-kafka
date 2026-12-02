@@ -1,12 +1,12 @@
 package main
 
 import (
+	"log/slog"
 	"os"
 
 	dcpkafka "github.com/Trendyol/go-dcp-kafka"
 	"github.com/Trendyol/go-dcp-kafka/couchbase"
 	"github.com/Trendyol/go-dcp-kafka/kafka/message"
-	"github.com/rs/zerolog"
 )
 
 func mapper(event couchbase.Event) []message.KafkaMessage {
@@ -35,12 +35,14 @@ func main() {
 	c.Start()
 }
 
-func createLogger() zerolog.Logger {
-	zerolog.MessageFieldName = "ms"
-
-	return zerolog.New(os.Stdout).
-		Level(zerolog.InfoLevel).
-		With().
-		Timestamp().
-		Logger()
+func createLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.MessageKey {
+				a.Key = "ms"
+			}
+			return a
+		},
+	}))
 }

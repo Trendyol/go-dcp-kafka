@@ -3,19 +3,19 @@ package kafka
 import (
 	"bytes"
 	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	"github.com/Trendyol/go-dcp/logger"
-	"github.com/rs/zerolog"
 	"github.com/segmentio/kafka-go"
 )
 
 func TestProducer(t *testing.T) {
 	var logBuf bytes.Buffer
-	logger.Set(zerolog.New(&logBuf).Level(zerolog.DebugLevel))
+	logger.Set(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 
 	mockConfig := config.Connector{
 		Kafka: config.Kafka{

@@ -19,6 +19,8 @@ import (
 	"github.com/segmentio/kafka-go/sasl/scram"
 )
 
+const cleanupPolicyConfigName = "cleanup.policy"
+
 type Client interface {
 	GetEndOffsets(topic string, partitions []int) ([]kafka.PartitionOffsets, error)
 	GetPartitions(topic string) ([]int, error)
@@ -132,7 +134,7 @@ func (c *client) CheckTopicIsCompacted(topic string) error {
 			{
 				ResourceType: kafka.ResourceTypeTopic,
 				ResourceName: topic,
-				ConfigNames:  []string{"cleanup.policy"},
+				ConfigNames:  []string{cleanupPolicyConfigName},
 			},
 		},
 		IncludeSynonyms:      false,
@@ -149,7 +151,7 @@ func (c *client) CheckTopicIsCompacted(topic string) error {
 
 		if resource.ResourceType == int8(kafka.ResourceTypeTopic) {
 			for _, entity := range resource.ConfigEntries {
-				if entity.ConfigName == "cleanup.policy" && entity.ConfigValue == "compact" {
+				if entity.ConfigName == cleanupPolicyConfigName && entity.ConfigValue == "compact" {
 					return nil
 				}
 			}
@@ -240,7 +242,7 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 				NumPartitions:     partition,
 				ReplicationFactor: replicationFactor,
 				ConfigEntries: []kafka.ConfigEntry{{
-					ConfigName:  "cleanup.policy",
+					ConfigName:  cleanupPolicyConfigName,
 					ConfigValue: "compact",
 				}, {
 					ConfigName:  "min.insync.replicas",
