@@ -67,7 +67,6 @@ type Batch struct {
 	processLatencyHist         latencyHistogram
 	batchProduceHist           latencyHistogram
 	mapperDurationHist         latencyHistogram
-	checkpointCommitHist       latencyHistogram
 	currentMessageBytes        int64
 	lastBatchSize              int64
 	lastBatchByteSize          int64
@@ -93,11 +92,7 @@ type Batch struct {
 	errLeaderNotAvailableTotal atomic.Uint64
 	errCanceledTotal           atomic.Uint64
 	errOtherTotal              atomic.Uint64
-	dcpEventMutationTotal      atomic.Uint64
-	dcpEventDeletionTotal      atomic.Uint64
-	dcpEventExpirationTotal    atomic.Uint64
 	eventSkippedTotal          atomic.Uint64
-	checkpointCommitTotal      atomic.Uint64
 	flushLock                  sync.Mutex
 	commitMu                   sync.Mutex
 	loopMu                     sync.Mutex
@@ -580,9 +575,7 @@ func (b *Batch) runCommit(commitFn func()) {
 	if !b.hasUncommittedAcks.Swap(false) {
 		return
 	}
-	start := time.Now()
 	fn()
-	b.recordCheckpointCommit(time.Since(start))
 }
 
 // Drain waits for all in-flight pipelined produce requests and acks to finish,

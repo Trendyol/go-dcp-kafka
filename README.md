@@ -120,7 +120,7 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for
 All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-metrics)) and `prometheus.DefaultGatherer` are exposed automatically on `/metrics`. See [example/grafana](example/grafana) for dashboards.
 
 <details>
-<summary>Show all 25 connector metrics</summary>
+<summary>Show all 22 connector metrics</summary>
 
 | Metric | Type | Labels | Description |
 |:---|:---|:---|:---|
@@ -129,7 +129,6 @@ All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-met
 | `cbgo_kafka_connector_batch_produce_latency_ms_current` | Gauge | — | Latest batch produce duration (ms). |
 | `cbgo_kafka_connector_batch_produce_duration_seconds` | Histogram | — | Batch produce duration (s). |
 | `cbgo_kafka_connector_mapper_duration_seconds` | Histogram | — | Micro-batch mapper duration (s). |
-| `cbgo_kafka_connector_checkpoint_commit_duration_seconds` | Histogram | — | Manual checkpoint commit duration (s). |
 | `cbgo_kafka_connector_batch_size_current` | Gauge | — | Messages in the latest batch produce. |
 | `cbgo_kafka_connector_batch_byte_size_current` | Gauge | — | Estimated RecordBatch v2 bytes in latest batch. |
 | `cbgo_kafka_connector_batch_in_flight_current` | Gauge | — | In-flight produce requests. |
@@ -140,11 +139,9 @@ All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-met
 | `cbgo_kafka_connector_batch_flush_total` | Counter | `reason` | Flushes (`size`, `bytes`, `batch_end`, `ticker`, `shutdown`). |
 | `cbgo_kafka_connector_batch_split_total` | Counter | — | Bisection splits after `MessageSizeTooLarge`. |
 | `cbgo_kafka_connector_produce_error_total` | Counter | `reason` | Failed produce attempts by error category. |
-| `cbgo_kafka_connector_dcp_event_total` | Counter | `kind` | DCP events received (`mutation`, `deletion`, `expiration`). |
 | `cbgo_kafka_connector_event_skipped_total` | Counter | — | Events discarded by mapper or unknown kind. |
 | `cbgo_kafka_connector_pipeline_slot_wait_total` | Counter | — | Pipeline waits for a free flush slot. |
 | `cbgo_kafka_connector_pipeline_key_conflict_wait_total` | Counter | — | Pipeline waits on a `(topic, key)` conflict. |
-| `cbgo_kafka_connector_checkpoint_commit_total` | Counter | — | Non-idle manual checkpoint commits. |
 | `cbgo_kafka_connector_rejection_log_total` | Counter | `result` | Dead-letter records (`success`, `error`). |
 | `cbgo_kafka_connector_rejection_log_truncated_total` | Counter | — | Dead-letter records truncated to fit budget. |
 | `cbgo_kafka_connector_message_total` | Counter | `result`, `topic` | Messages processed (max 1000 topics, `__other__` overflow). |

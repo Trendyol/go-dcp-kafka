@@ -326,7 +326,7 @@ When `metadata.type: connect` is enabled, `go-dcp-kafka`:
 5. **Verify clean resumption:**
    * Check `cbgo_total_lag_current` drains to `0`.
    * Confirm `cbgo_kafka_connector_message_total{result="success"}` rises only for post-cutover mutations (not a full bucket refeed) and `cbgo_kafka_connector_produce_error_total` stays `0`.
-   * Confirm `cbgo_kafka_connector_checkpoint_commit_total` advances after new mutations arrive.
+   * Confirm `cbgo_checkpoint_save_total` advances after new mutations arrive.
    * Once verified, remove the stopped Java connector definition (`DELETE /connectors/orders-source`).
 
 #### Edge Cases & Notes for `metadata.type: connect`
@@ -360,15 +360,15 @@ Use this when `connect-offsets` is inaccessible, compacted with non-standard con
 
 ## 6. Observability & Resource Sizing
 
-Update Prometheus scrape targets, Grafana dashboards, and alerts from Kafka Connect JMX/Micrometer names to `go-dcp` / `go-dcp-kafka` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#exposed-metrics)):
+Update Prometheus scrape targets, Grafana dashboards, and alerts from Kafka Connect JMX/Micrometer names to `go-dcp` / `go-dcp-kafka` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#metrics)):
 
 * **Throughput & bytes:** `rate(cbgo_kafka_connector_message_total[5m])` and `rate(cbgo_kafka_connector_message_bytes_total[5m])` (labels: `result`, `topic`; capped at 1,000 unique topics with `__other__` overflow).
 * **Batch requests & errors:** `rate(cbgo_kafka_connector_batch_request_total[5m])` (`result` = `success` | `error`), `rate(cbgo_kafka_connector_produce_error_total[5m])` (`reason` = `message_too_large` | `timeout` | `authorization` | `leader_not_available` | `canceled` | `other`), and `cbgo_kafka_connector_batch_split_total`.
-* **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_kafka_connector_batch_produce_duration_seconds_bucket[5m]))`, `cbgo_kafka_connector_latency_seconds`, `cbgo_kafka_connector_mapper_duration_seconds`, and `cbgo_kafka_connector_checkpoint_commit_duration_seconds`.
+* **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_kafka_connector_batch_produce_duration_seconds_bucket[5m]))`, `cbgo_kafka_connector_latency_seconds`, `cbgo_kafka_connector_mapper_duration_seconds`, and `go-dcp`'s `cbgo_offset_write_latency_ms_current`.
 * **Pipeline saturation & backpressure:** `cbgo_kafka_connector_batch_in_flight_current`, `cbgo_kafka_connector_pipeline_pending_acks_current`, `cbgo_kafka_connector_pipeline_slot_wait_total`, `cbgo_kafka_connector_pipeline_key_conflict_wait_total`, and `cbgo_kafka_connector_writer_pool_size_current`.
-* **DCP input & skipped events:** `cbgo_kafka_connector_dcp_event_total` (`kind` = `mutation` | `deletion` | `expiration`) and `cbgo_kafka_connector_event_skipped_total`.
+* **DCP input & skipped events:** `go-dcp` per-vBucket counters (`cbgo_mutation_total`, `cbgo_deletion_total`, `cbgo_expiration_total`) and `cbgo_kafka_connector_event_skipped_total`.
 * **Dead-letter / rejection log:** `cbgo_kafka_connector_rejection_log_total` (`result` = `success` | `error`) and `cbgo_kafka_connector_rejection_log_truncated_total`.
-* **DCP lag, commits & rebalances:** `cbgo_kafka_connector_checkpoint_commit_total`, `cbgo_kafka_connector_last_produce_timestamp_seconds`, plus `go-dcp` metrics (`cbgo_total_lag_current`, `cbgo_lag_current`, `cbgo_rebalancing_current`, `cbgo_checkpoint_save_total`).
+* **DCP lag, commits & rebalances:** `cbgo_kafka_connector_last_produce_timestamp_seconds`, plus `go-dcp` metrics (`cbgo_total_lag_current`, `cbgo_lag_current`, `cbgo_rebalancing_current`, `cbgo_checkpoint_save_total`).
 
 **Container sizing:** In 1M-document single-session benchmarks (`producerBatchSize: 2000`, `producerBatchBytes: 1mb`, `concurrentRequest: 4`, `dcp.bufferSize: 4mb`, `dcp.config.priority: high`), a single `go-dcp-kafka` instance used **`43.8 MiB` avg / `49.2 MiB` peak** working-set memory and `2.29` CPU cores at `312.4k docs/s` (vs. `699.5 MiB` avg / `865.6 MiB` peak and `3.22` cores at `119.0k docs/s` for default Java `kafka-connect-couchbase` `4.3.9`). Start pods with comfortable headroom (e.g. `256–512 MiB` memory limit) and scale up if documents are large, `producerBatchBytes` / `concurrentRequest` are increased, or `dcp.prefetch.enabled: true` is enabled.
 

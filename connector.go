@@ -351,32 +351,13 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, []sKafka.Me
 	return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped)
 }
 
-func addDCPEventKind(kind models.BatchEventKind, mutations, deletions, expirations *uint64) {
-	switch kind {
-	case models.BatchEventMutation:
-		*mutations++
-	case models.BatchEventDeletion:
-		*deletions++
-	case models.BatchEventExpiration:
-		*expirations++
-	}
-}
-
-func countDCPEventKinds(items []models.BatchItem) (mutations, deletions, expirations uint64) {
-	for i := range items {
-		addDCPEventKind(items[i].Kind, &mutations, &deletions, &expirations)
-	}
-	return mutations, deletions, expirations
-}
-
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 || c.producer.IsClosed() {
 		return nil
 	}
 	origItems := batch.Items
-	var mutations, deletions, expirations, skipped uint64
+	var skipped uint64
 	if c.batchMapper != nil {
-		mutations, deletions, expirations = countDCPEventKinds(origItems)
 		listenerTrace, shouldFinish := c.startListenerTrace()
 		if shouldFinish {
 			defer listenerTrace.Finish()
@@ -395,7 +376,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 				mapDur = time.Since(mapStart)
 			}
 			c.producer.RecordMapperDuration(mapDur)
-			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+			c.producer.RecordSkippedEvents(skipped)
 		}()
 		mapped := c.batchMapper(view)
 		mapDur = time.Since(mapStart)
@@ -427,7 +408,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 	var mappedCount uint64
 	defer func() {
 		if mappedCount > 0 {
-			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+			c.producer.RecordSkippedEvents(skipped)
 			c.producer.RecordMapperDuration(mapDur)
 		}
 	}()
@@ -436,7 +417,6 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		func(i int) (time.Time, []sKafka.Message) {
 			item := &origItems[i]
 			mappedCount++
-			addDCPEventKind(item.Kind, &mutations, &deletions, &expirations)
 			start := time.Now()
 			evTime, msgs := c.mapBatchItem(item)
 			mapDur += time.Since(start)

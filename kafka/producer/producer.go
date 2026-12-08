@@ -160,12 +160,12 @@ func (p *Producer) SnapshotMetrics() MetricSnapshot {
 	return p.ProducerBatch.SnapshotMetrics()
 }
 
-// RecordDCPEvents adds DCP event kind and mapper-skipped counts to producer metrics.
-func (p *Producer) RecordDCPEvents(mutations, deletions, expirations, skipped uint64) {
+// RecordSkippedEvents adds mapper-skipped event counts to producer metrics.
+func (p *Producer) RecordSkippedEvents(skipped uint64) {
 	if p == nil || p.ProducerBatch == nil {
 		return
 	}
-	p.ProducerBatch.RecordDCPEvents(mutations, deletions, expirations, skipped)
+	p.ProducerBatch.RecordSkippedEvents(skipped)
 }
 
 // RecordMapperDuration observes micro-batch mapping execution time.

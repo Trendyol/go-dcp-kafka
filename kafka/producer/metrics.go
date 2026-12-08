@@ -81,7 +81,6 @@ type MetricSnapshot struct {
 	ProcessLatencyHistogram      HistogramSnapshot
 	BatchProduceLatencyHistogram HistogramSnapshot
 	MapperDurationHistogram      HistogramSnapshot
-	CheckpointCommitHistogram    HistogramSnapshot
 	Messages                     []TopicMessageMetricCount
 	KafkaConnectorLatencyMs      int64
 	BatchProduceLatencyMs        int64
@@ -105,13 +104,9 @@ type MetricSnapshot struct {
 	ErrorLeaderNotAvailableTotal uint64
 	ErrorCanceledTotal           uint64
 	ErrorOtherTotal              uint64
-	DCPEventMutationTotal        uint64
-	DCPEventDeletionTotal        uint64
-	DCPEventExpirationTotal      uint64
 	EventSkippedTotal            uint64
 	PipelineSlotWaitTotal        uint64
 	PipelineKeyConflictWaitTotal uint64
-	CheckpointCommitTotal        uint64
 	RejectionLogSuccessTotal     uint64
 	RejectionLogErrorTotal       uint64
 	RejectionLogTruncatedTotal   uint64
@@ -307,23 +302,12 @@ func (b *Batch) recordProduceErrorReason(err error) {
 	}
 }
 
-// RecordDCPEvents adds DCP event kind and mapper-skipped counts for a micro-batch.
-func (b *Batch) RecordDCPEvents(mutations, deletions, expirations, skipped uint64) {
-	if b == nil {
+// RecordSkippedEvents adds mapper-skipped event counts for a micro-batch.
+func (b *Batch) RecordSkippedEvents(skipped uint64) {
+	if b == nil || skipped == 0 {
 		return
 	}
-	if mutations > 0 {
-		b.dcpEventMutationTotal.Add(mutations)
-	}
-	if deletions > 0 {
-		b.dcpEventDeletionTotal.Add(deletions)
-	}
-	if expirations > 0 {
-		b.dcpEventExpirationTotal.Add(expirations)
-	}
-	if skipped > 0 {
-		b.eventSkippedTotal.Add(skipped)
-	}
+	b.eventSkippedTotal.Add(skipped)
 }
 
 // RecordMapperDuration observes the time spent mapping a DCP micro-batch.
@@ -332,11 +316,6 @@ func (b *Batch) RecordMapperDuration(d time.Duration) {
 		return
 	}
 	b.mapperDurationHist.observe(d)
-}
-
-func (b *Batch) recordCheckpointCommit(d time.Duration) {
-	b.checkpointCommitTotal.Add(1)
-	b.checkpointCommitHist.observe(d)
 }
 
 func (b *Batch) recordProduceMetrics(duration time.Duration, msgCount int, byteSize int64, err error) {
@@ -438,11 +417,7 @@ func (b *Batch) SnapshotMetrics() MetricSnapshot {
 	snap.ErrorLeaderNotAvailableTotal = b.errLeaderNotAvailableTotal.Load()
 	snap.ErrorCanceledTotal = b.errCanceledTotal.Load()
 	snap.ErrorOtherTotal = b.errOtherTotal.Load()
-	snap.DCPEventMutationTotal = b.dcpEventMutationTotal.Load()
-	snap.DCPEventDeletionTotal = b.dcpEventDeletionTotal.Load()
-	snap.DCPEventExpirationTotal = b.dcpEventExpirationTotal.Load()
 	snap.EventSkippedTotal = b.eventSkippedTotal.Load()
-	snap.CheckpointCommitTotal = b.checkpointCommitTotal.Load()
 	if lastNs := b.lastProduceTimeUnixNano.Load(); lastNs > 0 {
 		snap.LastProduceTimestampSec = float64(lastNs) / float64(time.Second)
 	}
@@ -458,6 +433,5 @@ func (b *Batch) SnapshotMetrics() MetricSnapshot {
 	snap.ProcessLatencyHistogram = b.processLatencyHist.snapshot()
 	snap.BatchProduceLatencyHistogram = b.batchProduceHist.snapshot()
 	snap.MapperDurationHistogram = b.mapperDurationHist.snapshot()
-	snap.CheckpointCommitHistogram = b.checkpointCommitHist.snapshot()
 	return snap
 }
