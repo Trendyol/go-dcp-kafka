@@ -75,8 +75,6 @@ type connector struct {
 	config               *config.Connector
 	tracerComponent      atomic.Pointer[tracing.TracerComponent]
 	stateMu              sync.Mutex
-	commitStopCh         chan struct{}
-	commitDoneCh         chan struct{}
 	shutdownDrainTimeout time.Duration
 	drainTimerMu         sync.Mutex
 	drainTimer           *time.Timer
@@ -90,24 +88,6 @@ type connector struct {
 	closing              bool
 }
 
-func (c *connector) runCommitLoopWhenReady(stopCh, doneCh chan struct{}) {
-	defer close(doneCh)
-	if readyCh := c.dcp.WaitUntilReady(); readyCh != nil {
-		select {
-		case <-readyCh:
-		case <-stopCh:
-			return
-		}
-	}
-	c.stateMu.Lock()
-	isClosing := c.closing
-	c.stateMu.Unlock()
-	if isClosing {
-		return
-	}
-	c.producer.StartCommitLoop()
-}
-
 func (c *connector) Start() {
 	if c == nil || c.dcp == nil {
 		return
@@ -118,25 +98,12 @@ func (c *connector) Start() {
 		return
 	}
 	c.started = true
-	stopCh := make(chan struct{})
-	c.commitStopCh = stopCh
-	var doneCh chan struct{}
-	if c.config != nil && c.producer.ProducerBatch != nil &&
-		c.config.Kafka.BatchCommitTickerDuration != nil &&
-		*c.config.Kafka.BatchCommitTickerDuration > 0 {
-		doneCh = make(chan struct{})
-		c.commitDoneCh = doneCh
-	}
 	c.stateMu.Unlock()
-
-	if doneCh != nil {
-		go c.runCommitLoopWhenReady(stopCh, doneCh)
-	}
 
 	c.tracerComponent.Store(tracing.NewTracerComponent())
 	startReturned := false
 	defer func() {
-		c.stopCommitWaiter()
+		c.markClosing()
 		var fatal any
 		if c.producer.ProducerBatch != nil {
 			c.producer.MarkShuttingDown()
@@ -144,9 +111,6 @@ func (c *connector) Start() {
 				logger.Log.Error("error while closing producer", "error", err)
 			}
 			fatal = c.producer.TakeFatalErr()
-		}
-		if doneCh != nil {
-			<-doneCh
 		}
 		c.closeAuxResources()
 		c.stopShutdownDrainTimer()
@@ -222,21 +186,14 @@ func (c *connector) stopShutdownDrainTimer() {
 
 func (c *connector) beginShutdown() {
 	c.shuttingDown.Store(true)
-	c.stopCommitWaiter()
+	c.markClosing()
 	c.producer.MarkShuttingDown()
 	c.armShutdownDrainTimer()
 }
 
-func (c *connector) stopCommitWaiter() {
+func (c *connector) markClosing() {
 	c.stateMu.Lock()
 	c.closing = true
-	if c.commitStopCh != nil {
-		select {
-		case <-c.commitStopCh:
-		default:
-			close(c.commitStopCh)
-		}
-	}
 	c.stateMu.Unlock()
 }
 
@@ -252,14 +209,6 @@ func (c *connector) Close() {
 		c.beginShutdown()
 		defer func() {
 			c.stopShutdownDrainTimer()
-
-			c.stateMu.Lock()
-			doneCh := c.commitDoneCh
-			c.stateMu.Unlock()
-			if doneCh != nil {
-				<-doneCh
-			}
-
 			c.closeAuxResources()
 		}()
 
@@ -351,32 +300,13 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, []sKafka.Me
 	return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped)
 }
 
-func addDCPEventKind(kind models.BatchEventKind, mutations, deletions, expirations *uint64) {
-	switch kind {
-	case models.BatchEventMutation:
-		*mutations++
-	case models.BatchEventDeletion:
-		*deletions++
-	case models.BatchEventExpiration:
-		*expirations++
-	}
-}
-
-func countDCPEventKinds(items []models.BatchItem) (mutations, deletions, expirations uint64) {
-	for i := range items {
-		addDCPEventKind(items[i].Kind, &mutations, &deletions, &expirations)
-	}
-	return mutations, deletions, expirations
-}
-
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 || c.producer.IsClosed() {
 		return nil
 	}
 	origItems := batch.Items
-	var mutations, deletions, expirations, skipped uint64
+	var skipped uint64
 	if c.batchMapper != nil {
-		mutations, deletions, expirations = countDCPEventKinds(origItems)
 		listenerTrace, shouldFinish := c.startListenerTrace()
 		if shouldFinish {
 			defer listenerTrace.Finish()
@@ -395,7 +325,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 				mapDur = time.Since(mapStart)
 			}
 			c.producer.RecordMapperDuration(mapDur)
-			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+			c.producer.RecordSkippedEvents(skipped)
 		}()
 		mapped := c.batchMapper(view)
 		mapDur = time.Since(mapStart)
@@ -427,7 +357,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 	var mappedCount uint64
 	defer func() {
 		if mappedCount > 0 {
-			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+			c.producer.RecordSkippedEvents(skipped)
 			c.producer.RecordMapperDuration(mapDur)
 		}
 	}()
@@ -436,7 +366,6 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		func(i int) (time.Time, []sKafka.Message) {
 			item := &origItems[i]
 			mappedCount++
-			addDCPEventKind(item.Kind, &mutations, &deletions, &expirations)
 			start := time.Now()
 			evTime, msgs := c.mapBatchItem(item)
 			mapDur += time.Since(start)
@@ -588,18 +517,6 @@ func newDcpClient(
 	return dcp.NewBatchDcp(dcpCfg, batchCfg, conn.handleBatch)
 }
 
-func validateCheckpointType(cpType string) error {
-	switch cpType {
-	case "", "manual":
-		return nil
-	case "auto":
-		logger.Log.Warn("overriding checkpoint.type=\"auto\" with \"manual\" for at-least-once Kafka delivery")
-		return nil
-	default:
-		return fmt.Errorf("checkpoint.type: invalid value %q (expected \"manual\" or \"auto\")", cpType)
-	}
-}
-
 func configureMetadata(
 	kafkaClient kafka.Client,
 	metadataType string,
@@ -676,19 +593,13 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := validateCheckpointType(c.Dcp.Checkpoint.Type); err != nil {
-		return nil, err
-	}
 
-	// go-dcp v1.4.x clones config in GetConfig(), so Checkpoint.Type must be set
-	// before constructing the DCP client for manual checkpointing to take effect.
-	// go-dcp v1.4.x also validates metadata.type against couchbase/file/noop only,
+	// go-dcp v1.4.x validates metadata.type against couchbase/file/noop only,
 	// so substitute "noop" only for non-builtin types (kafka/connect/custom) while
 	// keeping Metadata.Config and Metadata.ReadOnly intact (couchbase membership
 	// reads bucket/cluster config from Metadata.Config, and noop metadata ignores it).
 	metadataType := strings.TrimSpace(c.Dcp.Metadata.Type)
 	metadataConfig := maps.Clone(c.Dcp.Metadata.Config)
-	c.Dcp.Checkpoint.Type = "manual"
 	dcpCfg := c.Dcp.Clone()
 	if shouldSubstituteNoopMetadata(metadataType, opts) {
 		dcpCfg.Metadata.Type = dcpConfig.MetadataTypeNoop

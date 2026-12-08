@@ -49,7 +49,7 @@ func TestLatencyHistogramConcurrentAndBounds(t *testing.T) {
 }
 
 func TestTopicCardinalityCapAndSnapshotCopy(t *testing.T) {
-	b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	defer b.Close()
 
 	for i := range maxTrackedTopicLabels + 25 {
@@ -97,7 +97,7 @@ func (s *stubRejectionMetricsHandler) SnapshotRejectionMetrics() (uint64, uint64
 
 func TestEnrichedProduceMetricsAndErrorClassification(t *testing.T) {
 	rej := &stubRejectionMetricsHandler{ok: 3, errCnt: 1, trunc: 2}
-	b := newBatch(time.Second, 0, &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}, 2, 1024, 2, func() {}, rej)
+	b := newBatch(time.Second, &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}, 2, 1024, 2, func() {}, rej)
 	defer b.Close()
 
 	// Exercise all 6 produce error classifications including WriteErrors unwrap.
@@ -118,17 +118,16 @@ func TestEnrichedProduceMetricsAndErrorClassification(t *testing.T) {
 	b.recordFlushReason(flushReasonTicker)
 	b.recordFlushReason(flushReasonShutdown)
 	b.batchSplitTotal.Add(4)
-	b.RecordDCPEvents(10, 2, 1, 3)
+	b.RecordSkippedEvents(3)
 	b.RecordMapperDuration(5 * time.Millisecond)
-	b.recordCheckpointCommit(8 * time.Millisecond)
 	b.recordTopicOutcomeBytes("orders", 420, true)
 
 	// Nil receiver guards.
 	var nilBatch *Batch
-	nilBatch.RecordDCPEvents(1, 1, 1, 1)
+	nilBatch.RecordSkippedEvents(1)
 	nilBatch.RecordMapperDuration(time.Millisecond)
 	var nilProd *Producer
-	nilProd.RecordDCPEvents(1, 1, 1, 1)
+	nilProd.RecordSkippedEvents(1)
 	nilProd.RecordMapperDuration(time.Millisecond)
 
 	snap := b.SnapshotMetrics()
@@ -148,13 +147,11 @@ func TestEnrichedProduceMetricsAndErrorClassification(t *testing.T) {
 		snap.BatchFlushBatchEndTotal != 1 || snap.BatchFlushTickerTotal != 1 || snap.BatchFlushShutdownTotal != 1 {
 		t.Fatalf("unexpected flush reason counts: %+v", snap)
 	}
-	if snap.BatchSplitTotal != 4 || snap.DCPEventMutationTotal != 10 || snap.DCPEventDeletionTotal != 2 ||
-		snap.DCPEventExpirationTotal != 1 || snap.EventSkippedTotal != 3 {
-		t.Fatalf("unexpected split/dcp event counts: %+v", snap)
+	if snap.BatchSplitTotal != 4 || snap.EventSkippedTotal != 3 {
+		t.Fatalf("unexpected split/skipped counts: %+v", snap)
 	}
-	if snap.MapperDurationHistogram.Count != 1 || snap.CheckpointCommitTotal != 1 || snap.CheckpointCommitHistogram.Count != 1 {
-		t.Fatalf("unexpected mapper/commit histograms: mapper=%d commit=%d/%d",
-			snap.MapperDurationHistogram.Count, snap.CheckpointCommitTotal, snap.CheckpointCommitHistogram.Count)
+	if snap.MapperDurationHistogram.Count != 1 {
+		t.Fatalf("unexpected mapper histogram count: %d", snap.MapperDurationHistogram.Count)
 	}
 	if snap.LastProduceTimestampSec <= 0 || snap.WriterPoolSize != 1 {
 		t.Fatalf("unexpected timestamp/pool size: ts=%f pool=%d", snap.LastProduceTimestampSec, snap.WriterPoolSize)

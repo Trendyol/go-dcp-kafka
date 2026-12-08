@@ -17,7 +17,6 @@ type Collector struct {
 	batchProduceLatency          *prometheus.Desc
 	batchProduceDurationSeconds  *prometheus.Desc
 	mapperDurationSeconds        *prometheus.Desc
-	checkpointCommitDuration     *prometheus.Desc
 	batchSize                    *prometheus.Desc
 	batchByteSize                *prometheus.Desc
 	batchInFlight                *prometheus.Desc
@@ -28,11 +27,9 @@ type Collector struct {
 	batchFlushTotal              *prometheus.Desc
 	batchSplitTotal              *prometheus.Desc
 	produceErrorTotal            *prometheus.Desc
-	dcpEventTotal                *prometheus.Desc
 	eventSkippedTotal            *prometheus.Desc
 	pipelineSlotWaitTotal        *prometheus.Desc
 	pipelineKeyConflictWaitTotal *prometheus.Desc
-	checkpointCommitTotal        *prometheus.Desc
 	rejectionLogTotal            *prometheus.Desc
 	rejectionLogTruncatedTotal   *prometheus.Desc
 	messageTotal                 *prometheus.Desc
@@ -49,7 +46,6 @@ func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
 		s.batchProduceLatency,
 		s.batchProduceDurationSeconds,
 		s.mapperDurationSeconds,
-		s.checkpointCommitDuration,
 		s.batchSize,
 		s.batchByteSize,
 		s.batchInFlight,
@@ -60,11 +56,9 @@ func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
 		s.batchFlushTotal,
 		s.batchSplitTotal,
 		s.produceErrorTotal,
-		s.dcpEventTotal,
 		s.eventSkippedTotal,
 		s.pipelineSlotWaitTotal,
 		s.pipelineKeyConflictWaitTotal,
-		s.checkpointCommitTotal,
 		s.rejectionLogTotal,
 		s.rejectionLogTruncatedTotal,
 		s.messageTotal,
@@ -127,7 +121,6 @@ func (s *Collector) Collect(ch chan<- prometheus.Metric) {
 	emitConstMetric(ch, s.batchProduceLatency, prometheus.GaugeValue, float64(snap.BatchProduceLatencyMs))
 	emitConstHistogram(ch, s.batchProduceDurationSeconds, snap.BatchProduceLatencyHistogram)
 	emitConstHistogram(ch, s.mapperDurationSeconds, snap.MapperDurationHistogram)
-	emitConstHistogram(ch, s.checkpointCommitDuration, snap.CheckpointCommitHistogram)
 
 	emitConstMetric(ch, s.batchSize, prometheus.GaugeValue, float64(snap.BatchSize))
 	emitConstMetric(ch, s.batchByteSize, prometheus.GaugeValue, float64(snap.BatchByteSize))
@@ -153,14 +146,10 @@ func (s *Collector) Collect(ch chan<- prometheus.Metric) {
 	emitConstMetric(ch, s.produceErrorTotal, prometheus.CounterValue, float64(snap.ErrorCanceledTotal), "canceled")
 	emitConstMetric(ch, s.produceErrorTotal, prometheus.CounterValue, float64(snap.ErrorOtherTotal), "other")
 
-	emitConstMetric(ch, s.dcpEventTotal, prometheus.CounterValue, float64(snap.DCPEventMutationTotal), "mutation")
-	emitConstMetric(ch, s.dcpEventTotal, prometheus.CounterValue, float64(snap.DCPEventDeletionTotal), "deletion")
-	emitConstMetric(ch, s.dcpEventTotal, prometheus.CounterValue, float64(snap.DCPEventExpirationTotal), "expiration")
 	emitConstMetric(ch, s.eventSkippedTotal, prometheus.CounterValue, float64(snap.EventSkippedTotal))
 
 	emitConstMetric(ch, s.pipelineSlotWaitTotal, prometheus.CounterValue, float64(snap.PipelineSlotWaitTotal))
 	emitConstMetric(ch, s.pipelineKeyConflictWaitTotal, prometheus.CounterValue, float64(snap.PipelineKeyConflictWaitTotal))
-	emitConstMetric(ch, s.checkpointCommitTotal, prometheus.CounterValue, float64(snap.CheckpointCommitTotal))
 
 	emitConstMetric(ch, s.rejectionLogTotal, prometheus.CounterValue, float64(snap.RejectionLogSuccessTotal), "success")
 	emitConstMetric(ch, s.rejectionLogTotal, prometheus.CounterValue, float64(snap.RejectionLogErrorTotal), "error")
@@ -211,11 +200,6 @@ func (s *Collector) initLatencyAndGaugeDescs() {
 		"kafka_connector_mapper_duration",
 		"seconds",
 		"Histogram of time spent mapping DCP micro-batches into Kafka messages in seconds.",
-	)
-	s.checkpointCommitDuration = newDesc(
-		"kafka_connector_checkpoint_commit_duration",
-		"seconds",
-		"Histogram of manual DCP checkpoint commit duration in seconds.",
 	)
 	s.batchSize = newDesc(
 		"kafka_connector_batch_size",
@@ -273,12 +257,6 @@ func (s *Collector) initCounterDescs() {
 		"Total failed Kafka batch produce attempts classified by error reason.",
 		"reason",
 	)
-	s.dcpEventTotal = newDesc(
-		"kafka_connector_dcp_event",
-		"total",
-		"Total DCP events received by event kind.",
-		"kind",
-	)
 	s.eventSkippedTotal = newDesc(
 		"kafka_connector_event_skipped",
 		"total",
@@ -293,11 +271,6 @@ func (s *Collector) initCounterDescs() {
 		"kafka_connector_pipeline_key_conflict_wait",
 		"total",
 		"Total times the concurrent pipeline waited on an in-flight (topic, key) ordering conflict.",
-	)
-	s.checkpointCommitTotal = newDesc(
-		"kafka_connector_checkpoint_commit",
-		"total",
-		"Total non-idle manual DCP checkpoint commits executed.",
 	)
 	s.rejectionLogTotal = newDesc(
 		"kafka_connector_rejection_log",

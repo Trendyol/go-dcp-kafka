@@ -299,11 +299,10 @@ func TestFiniteModeAndCouchbaseCheckpointSyncCommitResume(t *testing.T) {
 	}
 
 	runFinite := func() {
-		commitZero := time.Duration(0)
 		cfg := baseLiveConfig(env, "live-test", groupName, pickFreePort(t), config.Kafka{
-			CollectionTopicMapping:    map[string]string{"_default": topic},
-			BatchCommitTickerDuration: &commitZero,
+			CollectionTopicMapping: map[string]string{"_default": topic},
 		})
+		cfg.Dcp.Checkpoint.Type = "manual"
 		cfg.Dcp.Dcp.Mode = dcpConfig.DcpModeFinite
 		cfg.Dcp.Metadata.ReadOnly = false
 

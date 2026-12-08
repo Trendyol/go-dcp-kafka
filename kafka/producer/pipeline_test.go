@@ -52,7 +52,7 @@ func TestPipelineConcurrencyKeyOrderingAndFIFOAcks(t *testing.T) {
 		},
 	}
 
-	b := newBatch(time.Second, 0, nil, 1, 1024*1024, 4, nil, nil)
+	b := newBatch(time.Second, nil, 1, 1024*1024, 4, nil, nil)
 	b.writerOverride = fw
 	defer b.Close()
 
@@ -121,7 +121,7 @@ func TestPipelineConcurrencyKeyOrderingAndFIFOAcks(t *testing.T) {
 func TestPipelineFatalErrorLatchingAndRingCompaction(t *testing.T) {
 	// Exercise > 64 pending ack ring buffer compaction.
 	fwOK := &fakeMessageWriter{}
-	bOK := newBatch(time.Second, 0, nil, 10, 1024*1024, 4, nil, nil)
+	bOK := newBatch(time.Second, nil, 10, 1024*1024, 4, nil, nil)
 	bOK.writerOverride = fwOK
 	var count atomic.Int32
 	for i := range 100 {
@@ -141,7 +141,7 @@ func TestPipelineFatalErrorLatchingAndRingCompaction(t *testing.T) {
 			return errors.New("fatal write failure")
 		},
 	}
-	bErr := newBatch(time.Second, 0, nil, 1, 1024, 2, nil, nil)
+	bErr := newBatch(time.Second, nil, 1, 1024, 2, nil, nil)
 	bErr.writerOverride = fwErr
 	defer bErr.Close()
 
@@ -169,7 +169,7 @@ func TestPipelineFatalErrorLatchingAndRingCompaction(t *testing.T) {
 
 func TestPipelineAckPanicAndShutdownCancel(t *testing.T) {
 	// Ack callback panic latches into pipeline fatal error and re-panics on Drain().
-	b := newBatch(time.Second, 0, nil, 10, 1024, 2, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024, 2, nil, nil)
 	b.writerOverride = &fakeMessageWriter{}
 	defer b.Close()
 
@@ -188,7 +188,7 @@ func TestPipelineAckPanicAndShutdownCancel(t *testing.T) {
 
 	// Pipelined shutdown cancellation wakes blocked waiter without latching fatal error.
 	entered := make(chan struct{})
-	bCancel := newBatch(time.Second, 0, nil, 1, 1024, 1, nil, nil)
+	bCancel := newBatch(time.Second, nil, 1, 1024, 1, nil, nil)
 	bCancel.pipeline = newProducerPipeline(1, 1)
 	bCancel.shutdownDrainTimeout = 50 * time.Millisecond
 	bCancel.writerOverride = &fakeMessageWriter{
@@ -224,7 +224,7 @@ func TestPipelineAckPanicAndShutdownCancel(t *testing.T) {
 
 func TestPipelineEmptyBatchNilAckDoesNotDeadlockAndForceCommitDrains(t *testing.T) {
 	// Empty batch with nil ackFn/commitFn must release inMapping cleanly (no Drain deadlock).
-	b := newBatch(time.Second, 0, nil, 10, 1024, 2, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024, 2, nil, nil)
 	b.writerOverride = &fakeMessageWriter{}
 	b.ProcessBatch(2, func(int) (time.Time, []kafka.Message) {
 		return time.Now(), nil
@@ -306,7 +306,7 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 	p.mu.Unlock()
 
 	// Exercise acquireSlot / submit / submitSkipped fatal propagation (stopping vs non-stopping).
-	b := newBatch(time.Second, 0, nil, 10, 1024*1024, 2, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024*1024, 2, nil, nil)
 	workerHold := make(chan struct{})
 	b.pipeline.mu.Lock()
 	b.pipeline.fatalErr = errors.New("async boom")
@@ -402,7 +402,7 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 	}
 
 	// Exercise activeKeys map shrink when peakActiveKeys exceeds maxRetainedKeys (4096 when batchLimit=0).
-	bShrink := newBatch(time.Second, 0, nil, 0, 10*1024*1024, 2, nil, nil)
+	bShrink := newBatch(time.Second, nil, 0, 10*1024*1024, 2, nil, nil)
 	bShrink.writerOverride = &fakeMessageWriter{}
 	bShrink.ProcessBatch(4100, func(i int) (time.Time, []kafka.Message) {
 		return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("key-%d", i))}}
@@ -414,7 +414,7 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 	bShrink.Close()
 
 	// Spurious cond.Broadcast wakeups increment slotWaitTotal and keyConflictWaitTotal at most once per submit.
-	bWait := newBatch(time.Second, 0, nil, 2, 1024, 2, nil, nil)
+	bWait := newBatch(time.Second, nil, 2, 1024, 2, nil, nil)
 	bWait.writerOverride = &fakeMessageWriter{}
 	bWait.pipeline.mu.Lock()
 	bWait.pipeline.inFlight = bWait.pipeline.maxInFlight

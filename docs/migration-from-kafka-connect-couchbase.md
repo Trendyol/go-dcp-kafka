@@ -66,7 +66,7 @@ Unlike migrations that require a full backfill, `go-dcp-kafka`'s `metadata.type:
 | `producer.override.client.id` | `kafka.clientID` | Sent on both plaintext and TLS connections. |
 | `metadata.max.age.ms` | `kafka.metadataTTL: 60s` *(default)* | Optional `kafka.metadataTopics` restricts cached topic metadata (mapped topics, `rejectionLog.topic`, and `kafka`/`connect` metadata topics are merged in automatically). |
 | Worker `offset.storage.topic = connect-offsets` | `metadata.type: connect` + `metadata.config.topic` | `metadata.config.topic` defaults to `connect-offsets`. Verified to have `cleanup.policy` containing `compact` at startup. |
-| Worker `offset.flush.interval.ms` | `kafka.batchCommitTickerDuration: 5s` *(default)* | Periodic manual checkpoint commit interval (`0s` commits synchronously after every batch). Always drained & committed synchronously on rebalance/shutdown. |
+| Worker `offset.flush.interval.ms` | `checkpoint.interval: 60s` *(default)* | Native `go-dcp` periodic checkpoint save interval when `checkpoint.type: auto` *(default)*. Set `checkpoint.type: manual` to commit synchronously after every flushed batch. In-flight batches are always drained synchronously on rebalance and shutdown. |
 | `security.protocol = SSL` / `SASL_SSL` | `kafka.secureConnection: true` | Minimum TLS 1.2. Requires an explicit CA (`rootCA`/`rootCAPath`/`interCA`/`interCAPath`) unless `kafka.tls.skipVerify: true` (OS root CAs are not loaded). |
 | `ssl.truststore.location` | `kafka.rootCAPath` / `kafka.interCAPath` | Strict `$VAR`/`${VAR}` expansion (errors on unset variables) and strict PEM validation. Inline `rootCA`/`interCA` are redacted in logs. |
 | `sasl.mechanism = SCRAM-SHA-512` / `SCRAM-SHA-256` | `kafka.scramAlgorithm: SHA512` *(default)* | Also supports `SHA256`. Pair with `kafka.scramUsername` and `kafka.scramPassword` (redacted in logs). Omit both for TLS-only / mTLS. |
@@ -125,7 +125,8 @@ collectionNames:
   - customers
 
 checkpoint:
-  type: manual
+  type: auto # default; set "manual" to commit synchronously after every flushed batch
+  interval: 60s # go-dcp default periodic save interval for checkpoint.type: auto
   autoReset: earliest
 
 rollbackMitigation:
@@ -161,7 +162,6 @@ kafka:
   producerBatchSize: 2000
   producerBatchBytes: 1mb
   producerBatchTickerDuration: 1s
-  batchCommitTickerDuration: 5s
   concurrentRequest: 4
   requiredAcks: -1 # all ISR
   compression: 3 # 3 = LZ4
@@ -261,7 +261,7 @@ Plan for these differences before cutover:
 
 * **Sink connector (`CouchbaseSinkConnector`):** `go-dcp-kafka` is a **source** connector only (Couchbase → Kafka).
 * **Kafka Connect `Converter` / SMT / Schema Registry plugins:** Replace declarative plugin chains with Go code inside `Mapper` or `SetBatchMapper`.
-* **Java producer idempotence / exactly-once (`enable.idempotence` / transactional source):** `go-dcp-kafka` uses `segmentio/kafka-go` and provides **at-least-once** delivery (`checkpoint.type: manual`, ack strictly after Kafka produce succeeds). Ensure downstream consumers are idempotent on `(topic, key)` / `cas`.
+* **Java producer idempotence / exactly-once (`enable.idempotence` / transactional source):** `go-dcp-kafka` uses `segmentio/kafka-go` and provides **at-least-once** delivery (FIFO offset ack strictly after Kafka produce succeeds; `checkpoint.type: auto` by default or `manual` for per-batch commits). Ensure downstream consumers are idempotent on `(topic, key)` / `cas`.
 * **SASL mechanisms beyond SCRAM:** Only TLS/mTLS and `SCRAM-SHA-512` / `SCRAM-SHA-256` are built in (`PLAIN`, `OAUTHBEARER`, and Kerberos `GSSAPI` are not).
 * **JKS / PKCS12 truststores & OS system root CAs:** Export CA certificates to PEM and reference them via `rootCAPath`/`interCAPath` (or inline `rootCA`/`interCA`). Setting `secureConnection: true` does **not** load OS system root CAs; you must supply an explicit CA unless `tls.skipVerify: true`.
 * **`couchbase.black.hole.topic` & `couchbase.initial.offset.topic`:** Not needed; `go-dcp` advances checkpoints directly via `metadata.type` and `checkpoint.autoReset` / `checkpoint.initialOffsets`.
@@ -326,7 +326,7 @@ When `metadata.type: connect` is enabled, `go-dcp-kafka`:
 5. **Verify clean resumption:**
    * Check `cbgo_total_lag_current` drains to `0`.
    * Confirm `cbgo_kafka_connector_message_total{result="success"}` rises only for post-cutover mutations (not a full bucket refeed) and `cbgo_kafka_connector_produce_error_total` stays `0`.
-   * Confirm `cbgo_kafka_connector_checkpoint_commit_total` advances after new mutations arrive.
+   * Confirm `cbgo_checkpoint_save_total` advances after new mutations arrive.
    * Once verified, remove the stopped Java connector definition (`DELETE /connectors/orders-source`).
 
 #### Edge Cases & Notes for `metadata.type: connect`
@@ -360,15 +360,15 @@ Use this when `connect-offsets` is inaccessible, compacted with non-standard con
 
 ## 6. Observability & Resource Sizing
 
-Update Prometheus scrape targets, Grafana dashboards, and alerts from Kafka Connect JMX/Micrometer names to `go-dcp` / `go-dcp-kafka` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#exposed-metrics)):
+Update Prometheus scrape targets, Grafana dashboards, and alerts from Kafka Connect JMX/Micrometer names to `go-dcp` / `go-dcp-kafka` metrics (default `http://<pod>:8080/metrics`; full table in [README.md](../README.md#metrics)):
 
 * **Throughput & bytes:** `rate(cbgo_kafka_connector_message_total[5m])` and `rate(cbgo_kafka_connector_message_bytes_total[5m])` (labels: `result`, `topic`; capped at 1,000 unique topics with `__other__` overflow).
 * **Batch requests & errors:** `rate(cbgo_kafka_connector_batch_request_total[5m])` (`result` = `success` | `error`), `rate(cbgo_kafka_connector_produce_error_total[5m])` (`reason` = `message_too_large` | `timeout` | `authorization` | `leader_not_available` | `canceled` | `other`), and `cbgo_kafka_connector_batch_split_total`.
-* **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_kafka_connector_batch_produce_duration_seconds_bucket[5m]))`, `cbgo_kafka_connector_latency_seconds`, `cbgo_kafka_connector_mapper_duration_seconds`, and `cbgo_kafka_connector_checkpoint_commit_duration_seconds`.
+* **Tail latency (p95 / p99):** `histogram_quantile(0.99, rate(cbgo_kafka_connector_batch_produce_duration_seconds_bucket[5m]))`, `cbgo_kafka_connector_latency_seconds`, `cbgo_kafka_connector_mapper_duration_seconds`, and `go-dcp`'s `cbgo_offset_write_latency_ms_current`.
 * **Pipeline saturation & backpressure:** `cbgo_kafka_connector_batch_in_flight_current`, `cbgo_kafka_connector_pipeline_pending_acks_current`, `cbgo_kafka_connector_pipeline_slot_wait_total`, `cbgo_kafka_connector_pipeline_key_conflict_wait_total`, and `cbgo_kafka_connector_writer_pool_size_current`.
-* **DCP input & skipped events:** `cbgo_kafka_connector_dcp_event_total` (`kind` = `mutation` | `deletion` | `expiration`) and `cbgo_kafka_connector_event_skipped_total`.
+* **DCP input & skipped events:** `go-dcp` per-vBucket counters (`cbgo_mutation_total`, `cbgo_deletion_total`, `cbgo_expiration_total`) and `cbgo_kafka_connector_event_skipped_total`.
 * **Dead-letter / rejection log:** `cbgo_kafka_connector_rejection_log_total` (`result` = `success` | `error`) and `cbgo_kafka_connector_rejection_log_truncated_total`.
-* **DCP lag, commits & rebalances:** `cbgo_kafka_connector_checkpoint_commit_total`, `cbgo_kafka_connector_last_produce_timestamp_seconds`, plus `go-dcp` metrics (`cbgo_total_lag_current`, `cbgo_lag_current`, `cbgo_rebalancing_current`, `cbgo_checkpoint_save_total`).
+* **DCP lag, commits & rebalances:** `cbgo_kafka_connector_last_produce_timestamp_seconds`, plus `go-dcp` metrics (`cbgo_total_lag_current`, `cbgo_lag_current`, `cbgo_rebalancing_current`, `cbgo_checkpoint_save_total`).
 
 **Container sizing:** In 1M-document single-session benchmarks (`producerBatchSize: 2000`, `producerBatchBytes: 1mb`, `concurrentRequest: 4`, `dcp.bufferSize: 4mb`, `dcp.config.priority: high`), a single `go-dcp-kafka` instance used **`43.8 MiB` avg / `49.2 MiB` peak** working-set memory and `2.29` CPU cores at `312.4k docs/s` (vs. `699.5 MiB` avg / `865.6 MiB` peak and `3.22` cores at `119.0k docs/s` for default Java `kafka-connect-couchbase` `4.3.9`). Start pods with comfortable headroom (e.g. `256–512 MiB` memory limit) and scale up if documents are large, `producerBatchBytes` / `concurrentRequest` are increased, or `dcp.prefetch.enabled: true` is enabled.
 

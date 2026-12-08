@@ -198,12 +198,16 @@ func TestNewConfigValidateCheckpointAndBuilder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, okVal := range []string{"", "manual", "auto"} {
-		if err := validateCheckpointType(okVal); err != nil {
-			t.Fatalf("expected %q valid, got %v", okVal, err)
+	for _, okVal := range []string{"", "   ", "manual", "MANUAL", " Manual ", "auto", "AUTO", " Auto "} {
+		cfgCheck := orig.Clone()
+		cfgCheck.Dcp.Checkpoint.Type = okVal
+		if err := cfgCheck.Validate(); err != nil {
+			t.Fatalf("expected checkpoint.type %q valid, got %v", okVal, err)
 		}
 	}
-	if err := validateCheckpointType("bogus"); err == nil {
+	badCPCfg := orig.Clone()
+	badCPCfg.Dcp.Checkpoint.Type = "bogus"
+	if err := badCPCfg.Validate(); err == nil {
 		t.Fatal("expected error for invalid checkpoint.type")
 	}
 
@@ -405,11 +409,9 @@ func TestConfigureMetadata(t *testing.T) {
 }
 
 func TestConnectorLifecycleAndEventHandler(t *testing.T) {
-	commitInterval := 50 * time.Millisecond
 	cfg := &config.Connector{
 		Kafka: config.Kafka{
-			Brokers:                   []string{"127.0.0.1:1"},
-			BatchCommitTickerDuration: &commitInterval,
+			Brokers: []string{"127.0.0.1:1"},
 		},
 	}
 	cfg.ApplyDefaults()
@@ -713,11 +715,14 @@ func TestNewConnectorWiringSubstitutionAndRollback(t *testing.T) {
 	}
 
 	// Happy path: substitutes noop for kafka metadata while preserving Metadata.Config & ReadOnly,
-	// overrides checkpoint.type="auto" to "manual", attaches custom & shutdown metric collectors,
-	// wires DcpEventHandler, starts commit loop when readyCh closes, and triggers shutdown hook.
+	// keeps checkpoint.type="auto" without overriding checkpoint.interval or warning, attaches custom
+	// & shutdown metric collectors, wires DcpEventHandler, and triggers shutdown hook.
+	var logBuf strings.Builder
+	prevLog := logger.Log
+	logger.Log = logger.New(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
 	var capturedDcpCfg *dcpConfig.Dcp
-	readyCh := make(chan struct{})
-	fd4 := &fakeDcp{readyCh: readyCh}
+	fd4 := &fakeDcp{readyCh: make(chan struct{})}
 	fk4 := &fakeKafkaClient{}
 	customCol := prometheus.NewCounter(prometheus.CounterOpts{Name: "test_custom_col", Help: "h"})
 	c, err := newConnector(baseCfg(), connectorOptions{
@@ -732,11 +737,18 @@ func TestNewConnectorWiringSubstitutionAndRollback(t *testing.T) {
 			return fk4, nil
 		},
 	})
+	logger.Log = prevLog
 	if err != nil {
 		t.Fatalf("unexpected newConnector error: %v", err)
 	}
-	if capturedDcpCfg.Checkpoint.Type != "manual" {
-		t.Fatalf("expected checkpoint.type=manual, got %q", capturedDcpCfg.Checkpoint.Type)
+	if capturedDcpCfg.Checkpoint.Type != dcpConfig.CheckpointTypeAuto {
+		t.Fatalf("expected checkpoint.type=auto, got %q", capturedDcpCfg.Checkpoint.Type)
+	}
+	if capturedDcpCfg.Checkpoint.Interval != 0 {
+		t.Fatalf("expected checkpoint.interval left unset (go-dcp native 60s default), got %v", capturedDcpCfg.Checkpoint.Interval)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no warning log for checkpoint.type=auto, got %q", logBuf.String())
 	}
 	if capturedDcpCfg.Metadata.Type != dcpConfig.MetadataTypeNoop || !capturedDcpCfg.Metadata.ReadOnly ||
 		capturedDcpCfg.Metadata.Config["bucket"] != "membership-bucket" {
@@ -750,26 +762,81 @@ func TestNewConnectorWiringSubstitutionAndRollback(t *testing.T) {
 	}
 
 	impl := c.(*connector)
-	close(readyCh)
-	stopCh := make(chan struct{})
-	doneCh := make(chan struct{})
-	impl.runCommitLoopWhenReady(stopCh, doneCh)
-	<-doneCh
+	// In auto mode, producer does NOT call dcp.Commit on acknowledged batches or FlushPendingCommit.
+	impl.producer.ProcessBatch(1, func(int) (time.Time, []sKafka.Message) {
+		return time.Now(), nil
+	}, func() {}, fd4.Commit)
+	impl.producer.Drain()
+	impl.producer.FlushPendingCommit()
+	if fd4.commitCalls.Load() != 0 {
+		t.Fatalf("expected 0 Commit() calls in auto mode, got %d", fd4.commitCalls.Load())
+	}
 
 	// Verify shutdown drain timer executes when not stopped early.
 	impl.shutdownDrainTimeout = 5 * time.Millisecond
 	impl.armShutdownDrainTimer()
 	time.Sleep(20 * time.Millisecond)
 
-	// Calling runCommitLoopWhenReady while closing returns cleanly without starting loop.
 	impl.Close()
 	if !impl.shuttingDown.Load() || fk4.closed.Load() < 1 || fd4.closeCalled.Load() != 1 {
 		t.Fatalf("expected shutdown hook and clean close: shuttingDown=%v fk=%d fd=%d",
 			impl.shuttingDown.Load(), fk4.closed.Load(), fd4.closeCalled.Load())
 	}
-	doneCh2 := make(chan struct{})
-	impl.runCommitLoopWhenReady(stopCh, doneCh2)
-	<-doneCh2
+	// Start() after Close() is a no-op.
+	var startedAfterClose atomic.Bool
+	fd4.startFn = func() { startedAfterClose.Store(true) }
+	impl.Start()
+	if startedAfterClose.Load() {
+		t.Fatal("expected Start() after Close() to be a no-op")
+	}
+
+	// Empty checkpoint.type defaults to "auto"; mixed-case " Manual " normalizes to "manual" and commits every batch.
+	for _, tc := range []struct {
+		name        string
+		inputType   string
+		wantType    string
+		wantCommits int32
+	}{
+		{name: "empty defaults to auto", inputType: "", wantType: dcpConfig.CheckpointTypeAuto, wantCommits: 0},
+		{name: "mixed-case auto", inputType: " AUTO ", wantType: dcpConfig.CheckpointTypeAuto, wantCommits: 0},
+		{name: "explicit manual", inputType: "manual", wantType: "manual", wantCommits: 2},
+		{name: "mixed-case manual", inputType: " Manual ", wantType: "manual", wantCommits: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgCase := baseCfg()
+			cfgCase.Dcp.Checkpoint.Type = tc.inputType
+			var gotDcpCfg *dcpConfig.Dcp
+			fdCase := &fakeDcp{readyCh: make(chan struct{})}
+			connCase, err := newConnector(cfgCase, connectorOptions{
+				mapper: DefaultMapper,
+				newDcpClientFn: func(dc *dcpConfig.Dcp, _ *config.Connector, _ int64, _ *connector, _ connectorOptions) (dcp.Dcp, error) {
+					gotDcpCfg = dc
+					fdCase.cfg = dc
+					return fdCase, nil
+				},
+				createKafkaClientFn: func(*config.Connector) (kafka.Client, error) {
+					return &fakeKafkaClient{}, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("newConnector(%q): %v", tc.inputType, err)
+			}
+			defer connCase.Close()
+			if gotDcpCfg.Checkpoint.Type != tc.wantType {
+				t.Fatalf("expected checkpoint.type=%q, got %q", tc.wantType, gotDcpCfg.Checkpoint.Type)
+			}
+			ci := connCase.(*connector)
+			for range 2 {
+				ci.producer.ProcessBatch(1, func(int) (time.Time, []sKafka.Message) {
+					return time.Now(), nil
+				}, func() {}, fdCase.Commit)
+			}
+			ci.producer.Drain()
+			if got := fdCase.commitCalls.Load(); got != tc.wantCommits {
+				t.Fatalf("checkpoint.type=%q: expected %d Commit() calls, got %d", tc.inputType, tc.wantCommits, got)
+			}
+		})
+	}
 }
 
 func TestCreateKafkaClientMissingTopicAndAutoCreate(t *testing.T) {
