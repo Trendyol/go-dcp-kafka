@@ -1,12 +1,15 @@
 package kafka
 
 import (
+	"context"
+
 	"github.com/Trendyol/go-dcp-kafka/config"
 	"github.com/Trendyol/go-dcp-kafka/kafka/message"
 	"github.com/segmentio/kafka-go"
 )
 
 type SinkResponseHandlerContext struct {
+	Context context.Context
 	Message *message.KafkaMessage
 	Err     error
 }

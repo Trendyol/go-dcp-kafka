@@ -1,13 +1,11 @@
+version: 2
+
 project_name: go-dcp-kafka
 
 release:
   github:
     name: go-dcp-kafka
     owner: Trendyol
-
-before:
-  hooks:
-    - go mod tidy
 
 builds:
   - skip: true

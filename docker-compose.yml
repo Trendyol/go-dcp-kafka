@@ -1,55 +1,56 @@
-version: "3.8"
 services:
   couchbase:
     build:
       context: "test/couchbase"
     ports:
-      - "8091:8091"
-      - "11210:11210"
+      - "127.0.0.1:8091:8091"
+      - "127.0.0.1:11210:11210"
     healthcheck:
-      test: [ "CMD", "curl", "-f", "http://user:password@localhost:8091/pools/default/buckets/dcp-test" ]
+      test: ["CMD-SHELL", "test -f /tmp/cb-ready && curl -sf --max-time 5 -u user:password http://127.0.0.1:8091/pools/default/buckets/dcp-test >/dev/null"]
       interval: 2s
-      timeout: 3s
-      retries: 60
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.6.1
-    container_name: zookeeper
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-  broker:
-    image: confluentinc/cp-kafka:7.6.1
-    container_name: broker
+      timeout: 5s
+      retries: 90
+
+  kafka:
+    image: "${KAFKA_IMAGE:-apache/kafka:3.9.2@sha256:05b4616e0702ef2729327705d54ad6b50ea70b271c4b730fabd2320789fb7b02}"
     ports:
-      - "9092:9092"
-    depends_on:
-      - zookeeper
+      - "127.0.0.1:9092:9092"
     environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://broker:29092
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: true
-  kowl:
-    image: quay.io/cloudhut/kowl:master-59f68da
-    container_name: kowl
-    depends_on:
-      - broker
-    ports:
-      - "8081:8080"
-    environment:
-      KAFKA_BROKERS: 'broker:29092'
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_MESSAGE_MAX_BYTES: 1048588
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
     healthcheck:
-      test: wget --no-verbose --tries=1 --spider http://localhost:8080/api/topics/topicname/partitions || exit 1
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:29092 --list >/dev/null 2>&1"]
       interval: 2s
-      timeout: 3s
+      timeout: 5s
       retries: 60
-  redpanda-topic-create:
-    image: docker.redpanda.com/redpandadata/redpanda:v24.2.8
-    container_name: redpanda-topic-create
+
+  kafka-connect:
+    build:
+      context: "test/connect"
+      args:
+        KAFKA_IMAGE: "${KAFKA_IMAGE:-apache/kafka:3.9.2@sha256:05b4616e0702ef2729327705d54ad6b50ea70b271c4b730fabd2320789fb7b02}"
     depends_on:
-      - kowl
-    entrypoint: [ "bash", "-c", "sleep 10 && rpk topic create topicname -c max.message.bytes=1048576 --brokers broker:29092" ]
+      kafka:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /connectors HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]"]
+      interval: 2s
+      timeout: 5s
+      retries: 60

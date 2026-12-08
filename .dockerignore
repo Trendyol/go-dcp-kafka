@@ -1,0 +1,10 @@
+.git
+.github
+.gitignore
+.golangci.yml
+docs
+test/couchbase
+*.out
+coverage.html
+coverage.txt
+*.test

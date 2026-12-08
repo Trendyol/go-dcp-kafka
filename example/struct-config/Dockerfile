@@ -1,22 +1,23 @@
-FROM golang:1.26-alpine as builder
+# Build from repository root: docker build -f example/struct-config/Dockerfile .
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 WORKDIR /project
 
-COPY go.mod go.sum ./
-COPY main.go ./
-COPY config.yml ./config.yml
+COPY . .
+
+WORKDIR /project/example/struct-config
 
 RUN go mod download
-RUN CGO_ENABLED=0 go build -a -o example main.go
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o example main.go
 
-FROM alpine:3.17.0
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 WORKDIR /app
 
 RUN apk --no-cache add ca-certificates
 
-USER nobody
-COPY --from=builder --chown=nobody:nobody /project/example .
-COPY --from=builder --chown=nobody:nobody /project/config.yml ./config.yml
+COPY --from=builder --chmod=0555 /project/example/struct-config/example ./example
+
+USER 65532:65532
 
 ENTRYPOINT ["./example"]
