@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -910,4 +912,158 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 			t.Fatalf("expected only 'huge' in OnError, got %v", h.errors)
 		}
 	})
+}
+
+func TestBatchExplicitCloseNilGuardsAndMetricsOverflow(t *testing.T) {
+	// Nil *Batch receiver safety across all control/query methods.
+	var nilBatch *Batch
+	nilBatch.SetStopping(true)
+	nilBatch.MarkShuttingDown()
+	nilBatch.SetForceCommit(true)
+	nilBatch.MarkExplicitClose()
+	nilBatch.Drain()
+	nilBatch.PrepareEndRebalancing()
+	if nilBatch.DrainErr() != nil || nilBatch.TakeFatalErr() != nil || nilBatch.hasFatalErr() {
+		t.Fatal("expected nil/false from nil *Batch error accessors")
+	}
+	if (&Batch{}).requestContext() == nil {
+		t.Fatal("expected non-nil fallback context from zero *Batch")
+	}
+	_ = nilBatch.SnapshotMetrics()
+
+	// MarkExplicitClose classifies os.ErrDeadlineExceeded and net.ErrClosed as shutdown cancellations.
+	b := newBatch(time.Second, 0, nil, 2, 1024, 1, nil, nil)
+	if b.isShutdownCancellation(os.ErrDeadlineExceeded) {
+		t.Fatal("expected DeadlineExceeded NOT treated as shutdown before explicit close")
+	}
+	b.MarkExplicitClose()
+	if !b.isShutdownCancellation(os.ErrDeadlineExceeded) || !b.isShutdownCancellation(net.ErrClosed) {
+		t.Fatal("expected DeadlineExceeded/ErrClosed treated as shutdown after MarkExplicitClose")
+	}
+	if !b.isShutdownPanicVal(errShutdownCanceled) || b.isShutdownPanicVal("other") {
+		t.Fatal("unexpected isShutdownPanicVal classification")
+	}
+	// activeWriter returns nil for typed-nil *kafka.Writer and non-nil when set.
+	b.writerOverride = nil
+	b.Writer = nil
+	if b.activeWriter() != nil {
+		t.Fatal("expected nil activeWriter for nil *kafka.Writer")
+	}
+	b.Writer = &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}
+	if b.activeWriter() == nil {
+		t.Fatal("expected non-nil activeWriter when Writer set")
+	}
+	b.Close()
+
+	// AddMessages empty-slice ack paths (empty buffer vs non-empty buffer) and batchLimit chunking.
+	var acks atomic.Int32
+	fw := &fakeMessageWriter{}
+	bAdd := newBatch(time.Second, 0, nil, 2, 1024*1024, 1, nil, nil)
+	bAdd.writerOverride = fw
+	bAdd.AddMessages(&models.ListenerContext{Ack: func() { acks.Add(1) }}, nil, time.Now(), true)
+	if acks.Load() != 1 {
+		t.Fatalf("expected immediate ack for empty slice on empty buffer, got %d", acks.Load())
+	}
+	bAdd.AddMessages(nil, []kafka.Message{{Topic: "t", Key: []byte("k1")}}, time.Now(), false)
+	bAdd.AddMessages(&models.ListenerContext{Ack: func() { acks.Add(1) }}, nil, time.Now(), true)
+	if acks.Load() != 1 {
+		t.Fatalf("expected deferred ack for empty slice on non-empty buffer, got %d", acks.Load())
+	}
+	bAdd.FlushMessages()
+	if acks.Load() != 2 {
+		t.Fatalf("expected deferred ack flushed, got %d", acks.Load())
+	}
+	// While rebalancing, AddMessages and ProcessBatch are ignored cleanly.
+	bAdd.isDcpRebalancing = true
+	bAdd.AddMessages(nil, []kafka.Message{{Topic: "t", Key: []byte("skip")}}, time.Now(), true)
+	bAdd.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+		return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("skip")}}
+	}, nil, nil)
+	bAdd.isDcpRebalancing = false
+
+	// flushLocked suppresses panic when suppressPanic=true and latches syncFatal.
+	bAdd.writerOverride = &fakeMessageWriter{
+		writeFn: func(_ context.Context, _ []kafka.Message) error { return errors.New("write err") },
+	}
+	bAdd.flushLock.Lock()
+	bAdd.messages = []kafka.Message{{Topic: "t", Key: []byte("k")}}
+	bAdd.currentMessageBytes = totalSizeOfMessages(bAdd.messages)
+	bAdd.flushLocked(true)
+	bAdd.flushLock.Unlock()
+	if !bAdd.hasFatalErr() {
+		t.Fatal("expected syncFatal latched after flushLocked(true)")
+	}
+	// Further AddMessages calls observe latched syncFatal and panic when not stopping.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected AddMessages to panic on latched syncFatal")
+			}
+		}()
+		bAdd.AddMessages(nil, []kafka.Message{{Topic: "t", Key: []byte("k2")}}, time.Now(), true)
+	}()
+	bAdd.Close()
+
+	// Topic metric cardinality cap (>1000 unique topics overflows to "__other__") and future-timestamp latency clamp.
+	bMet := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	defer bMet.Close()
+	counts := make(map[string]int64, 1005)
+	for i := range 1005 {
+		counts[fmt.Sprintf("topic-%d", i)] = 1
+	}
+	bMet.recordBatchTopicOutcomes(nil, true)
+	bMet.recordProcessLatency(time.Time{})
+	bMet.recordBatchTopicOutcomes(counts, true)
+	bMet.recordTopicOutcome("topic-extra", true)
+	bMet.recordBatchTopicOutcomes(counts, false)
+	bMet.recordTopicOutcome("topic-extra-err", false)
+	bMet.recordProcessLatency(time.Now().Add(time.Minute)) // clamped to 0
+	snap := bMet.SnapshotMetrics()
+	if snap.KafkaConnectorLatencyMs != 0 {
+		t.Fatalf("expected negative latency clamped to 0, got %d", snap.KafkaConnectorLatencyMs)
+	}
+	otherOK, otherErr := topicCounts(snap, overflowTopicLabel)
+	if otherOK != 6 || otherErr != 6 {
+		t.Fatalf("expected __other__ counts ok=6 err=6, got ok=%d err=%d", otherOK, otherErr)
+	}
+}
+
+func TestAcquireWriterExclusivePoolAndClose(t *testing.T) {
+	primary := &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}
+	var created atomic.Int32
+	b := newBatch(time.Second, 0, primary, 10, 1024, 4, nil, nil)
+	b.writerFactory = func() *kafka.Writer {
+		created.Add(1)
+		return &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}
+	}
+
+	w1, rel1 := b.acquireWriter()
+	w2, rel2 := b.acquireWriter()
+	w3, rel3 := b.acquireWriter()
+	if w1 != primary || w2 == nil || w3 == nil || w1 == w2 || w2 == w3 || w1 == w3 {
+		t.Fatalf("expected 3 distinct writers across concurrent slots")
+	}
+	if created.Load() != 2 {
+		t.Fatalf("expected 2 lazily created extra writers, got %d", created.Load())
+	}
+
+	// Releasing and re-acquiring reuses pooled writers without creating more.
+	rel2()
+	rel1()
+	w1Again, rel1Again := b.acquireWriter()
+	w2Again, rel2Again := b.acquireWriter()
+	if w1Again != primary || w2Again != w2 || created.Load() != 2 {
+		t.Fatalf("expected writer reuse, created=%d", created.Load())
+	}
+	rel1Again()
+	rel2Again()
+	rel3()
+
+	if err := b.closeWriter(); err != nil {
+		t.Fatalf("closeWriter failed: %v", err)
+	}
+	if closedW, _ := b.acquireWriter(); closedW != nil {
+		t.Fatalf("expected nil writer after closeWriter")
+	}
+	b.Close()
 }

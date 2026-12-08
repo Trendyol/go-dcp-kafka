@@ -250,3 +250,161 @@ func TestPipelineEmptyBatchNilAckDoesNotDeadlockAndForceCommitDrains(t *testing.
 	}
 	b.Close()
 }
+
+func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
+	var nilPipe *producerPipeline
+	nilPipe.wake()
+	if maxRetainedSliceCap(0) != defaultMaxRetainedKeys {
+		t.Fatalf("expected defaultMaxRetainedKeys for sizeLimit=0")
+	}
+
+	p := newProducerPipeline(2)
+	p.recycleSlot(nil, 4)
+
+	// Exercise batchSlot.reset when batchKeys exceeds maxCap (64).
+	bigSlot := newBatchSlot(4)
+	for i := range 70 {
+		bigSlot.add(kafka.Message{Topic: "t", Key: []byte(fmt.Sprintf("k-%d", i))}, 10, time.Time{})
+	}
+	bigSlot.reset(4, false)
+	if len(bigSlot.batchKeys) != 0 || bigSlot.byteSize != 0 {
+		t.Fatalf("expected bigSlot reset cleanly")
+	}
+
+	// Exercise hasKeyConflictLocked when len(slotKeys) > len(activeKeys).
+	p.mu.Lock()
+	p.activeKeys["t\x00hit"] = 1
+	if p.hasKeyConflictLocked(map[string]struct{}{"t\x00a": {}, "t\x00b": {}, "t\x00c": {}}) {
+		t.Fatal("expected no key conflict")
+	}
+	if !p.hasKeyConflictLocked(map[string]struct{}{"t\x00a": {}, "t\x00hit": {}, "t\x00c": {}}) {
+		t.Fatal("expected key conflict on larger slotKeys map")
+	}
+	delete(p.activeKeys, "t\x00hit")
+
+	// Exercise popPendingLocked compaction and oversized cap (> 256) release.
+	for range 130 {
+		p.pendingAcks = append(p.pendingAcks, &pendingAckEntry{done: true})
+	}
+	for range 65 {
+		p.popPendingLocked()
+	}
+	if p.pendingHead != 0 || len(p.pendingAcks) != 65 {
+		t.Fatalf("expected compaction to head=0 len=65, got head=%d len=%d", p.pendingHead, len(p.pendingAcks))
+	}
+	p.pendingAcks = make([]*pendingAckEntry, 300)
+	p.pendingHead = 299
+	p.popPendingLocked()
+	if p.pendingAcks != nil {
+		t.Fatal("expected oversized pendingAcks released on empty")
+	}
+	p.pendingAcks = make([]*pendingAckEntry, 300)
+	p.clearPendingLocked()
+	if p.pendingAcks != nil {
+		t.Fatal("expected oversized pendingAcks released by clearPendingLocked")
+	}
+	p.mu.Unlock()
+
+	// Exercise acquireSlot / submit / submitSkipped fatal propagation (stopping vs non-stopping).
+	b := newBatch(time.Second, 0, nil, 10, 1024*1024, 2, nil, nil)
+	workerHold := make(chan struct{})
+	b.pipeline.mu.Lock()
+	b.pipeline.fatalErr = errors.New("async boom")
+	b.pipeline.inFlight = 1
+	b.pipeline.mu.Unlock()
+
+	b.SetStopping(true)
+	if b.pipeline.beginMapping(b) {
+		t.Fatal("expected beginMapping=false when fatalErr set and stopping")
+	}
+	if _, ok := b.pipeline.acquireSlot(b, 2); ok {
+		t.Fatal("expected acquireSlot=false when fatalErr set and stopping")
+	}
+	if b.pipeline.submit(b, newBatchSlot(2), nil, nil, false) {
+		t.Fatal("expected submit=false when fatalErr set and stopping")
+	}
+	if b.pipeline.submitSkipped(b, nil, nil, false) {
+		t.Fatal("expected submitSkipped=false when fatalErr set and stopping")
+	}
+
+	b.SetStopping(false)
+	go func() {
+		<-workerHold
+		b.pipeline.mu.Lock()
+		b.pipeline.inFlight = 0
+		b.pipeline.cond.Broadcast()
+		b.pipeline.mu.Unlock()
+	}()
+	close(workerHold)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected acquireSlot to wait idle and re-panic fatalErr")
+			}
+		}()
+		_, _ = b.pipeline.acquireSlot(b, 2)
+	}()
+
+	b.pipeline.mu.Lock()
+	b.pipeline.fatalErr = errors.New("submit boom")
+	b.pipeline.inMapping = 1
+	b.pipeline.mu.Unlock()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected submit to re-panic fatalErr")
+			}
+		}()
+		_ = b.pipeline.submit(b, newBatchSlot(2), nil, nil, true)
+	}()
+	if b.pipeline.inMapping != 0 {
+		t.Fatalf("expected inMapping=0 after submit fatal, got %d", b.pipeline.inMapping)
+	}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected submitSkipped to re-panic ackFn panic")
+			}
+		}()
+		_ = b.pipeline.submitSkipped(b, func() { panic("ack panic") }, nil, false)
+	}()
+
+	b.pipeline.mu.Lock()
+	b.pipeline.fatalErr = errors.New("preexisting fatal")
+	b.pipeline.mu.Unlock()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected submitSkipped to re-panic preexisting fatalErr")
+			}
+		}()
+		_ = b.pipeline.submitSkipped(b, nil, nil, false)
+	}()
+
+	b.pipeline.mu.Lock()
+	b.pipeline.canceled = true
+	b.pipeline.mu.Unlock()
+	if b.pipeline.beginMapping(b) {
+		t.Fatal("expected beginMapping=false when canceled")
+	}
+	if _, ok := b.pipeline.acquireSlot(b, 2); ok {
+		t.Fatal("expected acquireSlot=false when canceled")
+	}
+	if b.pipeline.submitSkipped(b, nil, nil, false) {
+		t.Fatal("expected submitSkipped=false when canceled")
+	}
+	b.Close()
+
+	// Exercise activeKeys map shrink when peakActiveKeys exceeds defaultMaxRetainedKeys (4096).
+	bShrink := newBatch(time.Second, 0, nil, 5000, 10*1024*1024, 2, nil, nil)
+	bShrink.writerOverride = &fakeMessageWriter{}
+	bShrink.ProcessBatch(4100, func(i int) (time.Time, []kafka.Message) {
+		return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("key-%d", i))}}
+	}, nil, nil)
+	bShrink.Drain()
+	if bShrink.pipeline.peakActiveKeys != 0 {
+		t.Fatalf("expected activeKeys map reset after >4096 peak keys, got %d", bShrink.pipeline.peakActiveKeys)
+	}
+	bShrink.Close()
+}

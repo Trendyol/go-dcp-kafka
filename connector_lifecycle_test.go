@@ -1,6 +1,7 @@
 package dcpkafka
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -571,4 +572,306 @@ func TestConnectorPrintConfigCreateClientAndFatalRepanic(t *testing.T) {
 		}()
 		h.BeforeRebalanceStart()
 	}()
+}
+
+type failingSinkHandler struct {
+	initErr any
+}
+
+func (f *failingSinkHandler) OnInit(_ *kafka.SinkResponseHandlerInitContext) {
+	if f.initErr != nil {
+		panic(f.initErr)
+	}
+}
+func (*failingSinkHandler) OnSuccess(_ *kafka.SinkResponseHandlerContext) {}
+func (*failingSinkHandler) OnError(_ *kafka.SinkResponseHandlerContext)   {}
+
+func TestNewConnectorWiringSubstitutionAndRollback(t *testing.T) {
+	baseCfg := func() *config.Connector {
+		return &config.Connector{
+			Dcp: dcpConfig.Dcp{
+				Hosts:      []string{"localhost:8091"},
+				BucketName: "travel-sample",
+				Checkpoint: dcpConfig.Checkpoint{Type: "auto"},
+				Dcp: dcpConfig.ExternalDcp{
+					Group: dcpConfig.DCPGroup{Name: "grp-test"},
+				},
+				Metadata: dcpConfig.Metadata{
+					Type:     MetadataTypeKafka,
+					ReadOnly: true,
+					Config: map[string]string{
+						"topic":             "cp-topic",
+						"partition":         "2",
+						"replicationFactor": "1",
+						"bucket":            "membership-bucket",
+					},
+				},
+			},
+			Kafka: config.Kafka{
+				Brokers:                []string{"127.0.0.1:9092"},
+				CollectionTopicMapping: map[string]string{"_default": "events"},
+			},
+		}
+	}
+
+	// Config validation & checkpoint type errors.
+	if _, err := newConnector(12345, connectorOptions{mapper: DefaultMapper}); err == nil {
+		t.Fatal("expected invalid config error")
+	}
+	if _, err := newConnector(baseCfg(), connectorOptions{}); err == nil {
+		t.Fatal("expected nil mapper error")
+	}
+	badCfg := baseCfg()
+	badCfg.Kafka.Brokers = nil
+	if _, err := newConnector(badCfg, connectorOptions{mapper: DefaultMapper}); err == nil {
+		t.Fatal("expected Validate error for missing brokers")
+	}
+	badCP := baseCfg()
+	badCP.Dcp.Checkpoint.Type = "bogus"
+	if _, err := newConnector(badCP, connectorOptions{mapper: DefaultMapper}); err == nil {
+		t.Fatal("expected invalid checkpoint.type error")
+	}
+
+	// dcpFactory failure returns error cleanly.
+	if _, err := newConnector(baseCfg(), connectorOptions{
+		mapper: DefaultMapper,
+		newDcpClientFn: func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error) {
+			return nil, errors.New("dcp init failed")
+		},
+	}); err == nil {
+		t.Fatal("expected dcp init error")
+	}
+
+	// createKafkaClientFn failure rolls back dcp.Close().
+	fd1 := &fakeDcp{readyCh: make(chan struct{}), cfg: &baseCfg().Dcp}
+	if _, err := newConnector(baseCfg(), connectorOptions{
+		mapper: DefaultMapper,
+		newDcpClientFn: func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error) {
+			return fd1, nil
+		},
+		createKafkaClientFn: func(*config.Connector) (kafka.Client, error) {
+			return nil, errors.New("kafka init failed")
+		},
+	}); err == nil || fd1.closeCalled.Load() != 1 {
+		t.Fatalf("expected rollback dcp.Close()=1 on kafka failure, err=%v closed=%d", err, fd1.closeCalled.Load())
+	}
+
+	// configureMetadata failure rolls back both kafkaClient.Close() and dcp.Close().
+	fd2 := &fakeDcp{readyCh: make(chan struct{}), cfg: &baseCfg().Dcp}
+	fk2 := &fakeKafkaClient{}
+	if _, err := newConnector(baseCfg(), connectorOptions{
+		mapper: DefaultMapper,
+		mdFunc: func(dcpCouchbase.Client) dcpMetadata.Metadata { return nil },
+		newDcpClientFn: func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error) {
+			return fd2, nil
+		},
+		createKafkaClientFn: func(*config.Connector) (kafka.Client, error) {
+			return fk2, nil
+		},
+	}); err == nil || fk2.closed.Load() != 1 || fd2.closeCalled.Load() != 1 {
+		t.Fatalf("expected rollback on metadata failure, err=%v fk=%d fd=%d", err, fk2.closed.Load(), fd2.closeCalled.Load())
+	}
+
+	// producer.NewProducer panic (e.g., SinkResponseHandler.OnInit panic) rolls back metadataCloser, kafkaClient, and dcp.
+	fd3 := &fakeDcp{readyCh: make(chan struct{}), cfg: &baseCfg().Dcp}
+	fk3 := &fakeKafkaClient{}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic propagated from SinkResponseHandler.OnInit")
+			}
+		}()
+		_, _ = newConnector(baseCfg(), connectorOptions{
+			mapper:              DefaultMapper,
+			sinkResponseHandler: &failingSinkHandler{initErr: "handler init panic"},
+			newDcpClientFn: func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error) {
+				return fd3, nil
+			},
+			createKafkaClientFn: func(*config.Connector) (kafka.Client, error) {
+				return fk3, nil
+			},
+		})
+	}()
+	if fk3.closed.Load() != 1 || fd3.closeCalled.Load() != 1 {
+		t.Fatalf("expected rollback on OnInit panic, fk=%d fd=%d", fk3.closed.Load(), fd3.closeCalled.Load())
+	}
+
+	// producer.NewProducer error also rolls back cleanly.
+	fd3Err := &fakeDcp{readyCh: make(chan struct{}), cfg: &baseCfg().Dcp}
+	fk3Err := &fakeKafkaClient{}
+	if _, err := newConnector(baseCfg(), connectorOptions{
+		mapper: DefaultMapper,
+		newDcpClientFn: func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error) {
+			return fd3Err, nil
+		},
+		createKafkaClientFn: func(cc *config.Connector) (kafka.Client, error) {
+			cc.Kafka.ProducerBatchBytes = "invalid"
+			return fk3Err, nil
+		},
+	}); err == nil || fk3Err.closed.Load() != 1 || fd3Err.closeCalled.Load() != 1 {
+		t.Fatalf("expected rollback on producer error, err=%v fk=%d fd=%d", err, fk3Err.closed.Load(), fd3Err.closeCalled.Load())
+	}
+
+	// Happy path: substitutes noop for kafka metadata while preserving Metadata.Config & ReadOnly,
+	// overrides checkpoint.type="auto" to "manual", attaches custom & shutdown metric collectors,
+	// wires DcpEventHandler, starts commit loop when readyCh closes, and triggers shutdown hook.
+	var capturedDcpCfg *dcpConfig.Dcp
+	readyCh := make(chan struct{})
+	fd4 := &fakeDcp{readyCh: readyCh}
+	fk4 := &fakeKafkaClient{}
+	customCol := prometheus.NewCounter(prometheus.CounterOpts{Name: "test_custom_col", Help: "h"})
+	c, err := newConnector(baseCfg(), connectorOptions{
+		mapper:           DefaultMapper,
+		metricCollectors: []prometheus.Collector{customCol},
+		newDcpClientFn: func(dc *dcpConfig.Dcp, _ *config.Connector, _ int64, _ *connector, _ connectorOptions) (dcp.Dcp, error) {
+			capturedDcpCfg = dc
+			fd4.cfg = dc
+			return fd4, nil
+		},
+		createKafkaClientFn: func(*config.Connector) (kafka.Client, error) {
+			return fk4, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected newConnector error: %v", err)
+	}
+	if capturedDcpCfg.Checkpoint.Type != "manual" {
+		t.Fatalf("expected checkpoint.type=manual, got %q", capturedDcpCfg.Checkpoint.Type)
+	}
+	if capturedDcpCfg.Metadata.Type != dcpConfig.MetadataTypeNoop || !capturedDcpCfg.Metadata.ReadOnly ||
+		capturedDcpCfg.Metadata.Config["bucket"] != "membership-bucket" {
+		t.Fatalf("expected noop substitution preserving Config/ReadOnly, got %+v", capturedDcpCfg.Metadata)
+	}
+	if len(fd4.collectors) != 2 || fd4.evHandler == nil || fd4.setMd == nil {
+		t.Fatalf("expected 2 collectors, event handler, and kafka metadata set")
+	}
+	if c.GetDcpClient() != nil {
+		t.Fatalf("expected nil fakeDcp GetClient")
+	}
+
+	impl := c.(*connector)
+	close(readyCh)
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	impl.runCommitLoopWhenReady(stopCh, doneCh)
+	<-doneCh
+
+	// Verify shutdown drain timer executes when not stopped early.
+	impl.shutdownDrainTimeout = 5 * time.Millisecond
+	impl.armShutdownDrainTimer()
+	time.Sleep(20 * time.Millisecond)
+
+	// Calling runCommitLoopWhenReady while closing returns cleanly without starting loop.
+	impl.Close()
+	if !impl.shuttingDown.Load() || fk4.closed.Load() < 1 || fd4.closeCalled.Load() != 1 {
+		t.Fatalf("expected shutdown hook and clean close: shuttingDown=%v fk=%d fd=%d",
+			impl.shuttingDown.Load(), fk4.closed.Load(), fd4.closeCalled.Load())
+	}
+	doneCh2 := make(chan struct{})
+	impl.runCommitLoopWhenReady(stopCh, doneCh2)
+	<-doneCh2
+}
+
+func TestCreateKafkaClientMissingTopicAndAutoCreate(t *testing.T) {
+	// AllowAutoTopicCreation=true succeeds without dialing any broker.
+	cl, err := createKafkaClient(&config.Connector{
+		Kafka: config.Kafka{
+			Brokers:                []string{"127.0.0.1:1"},
+			CollectionTopicMapping: map[string]string{"_default": "events"},
+			AllowAutoTopicCreation: true,
+			ReadTimeout:            100 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected success with AllowAutoTopicCreation=true, got %v", err)
+	}
+	if closer, ok := cl.(interface{ Close() error }); ok {
+		_ = closer.Close()
+	}
+
+	// AllowAutoTopicCreation=false fails CheckTopics, closes client, and sanitizes credentials.
+	_, err = createKafkaClient(&config.Connector{
+		Kafka: config.Kafka{
+			Brokers:                []string{"127.0.0.1:1"},
+			CollectionTopicMapping: map[string]string{"_default": "missing"},
+			AllowAutoTopicCreation: false,
+			ReadTimeout:            100 * time.Millisecond,
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "collection topic mapping error") {
+		t.Fatalf("expected collection topic mapping error, got %v", err)
+	}
+
+	// Bad YAML path returns error cleanly.
+	if _, err := newConnectorConfigFromPath(filepath.Join(t.TempDir(), "does-not-exist.yml")); err == nil {
+		t.Fatal("expected error for missing YAML file")
+	}
+	badYAML := filepath.Join(t.TempDir(), "bad.yml")
+	if err := os.WriteFile(badYAML, []byte(":\n\t[broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newConnectorConfigFromPath(badYAML); err == nil {
+		t.Fatal("expected error for invalid YAML syntax")
+	}
+
+	// DcpEventHandler BeforeStreamStart re-panics latched fatal error, AfterStreamStart/Stop are safe.
+	cfg := &config.Connector{Kafka: config.Kafka{Brokers: []string{"127.0.0.1:1"}}}
+	cfg.ApplyDefaults()
+	p, err := producer.NewProducer(&fakeKafkaClient{}, cfg, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+	p.ProducerBatch.Writer = nil
+	p.SetStopping(true)
+	p.ProcessBatch(1, func(int) (time.Time, []sKafka.Message) {
+		return time.Now(), []sKafka.Message{{Topic: "t", Key: []byte("k")}}
+	}, nil, nil)
+	h := &DcpEventHandler{producerBatch: p.ProducerBatch}
+	h.AfterStreamStart()
+	h.AfterStreamStop()
+	// Stopping suppresses panic inside drainAndCommitRebalance.
+	h.BeforeRebalanceStart()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected BeforeStreamStart to re-panic latched fatal error")
+			}
+		}()
+		h.BeforeStreamStart()
+	}()
+	// Nil receiver safety on drainAndCommitSafe.
+	(*DcpEventHandler)(nil).drainAndCommitSafe()
+}
+
+func TestConfigureMetadataAdditionalBranches(t *testing.T) {
+	fd := &fakeDcp{cfg: &dcpConfig.Dcp{BucketName: "b", Dcp: dcpConfig.ExternalDcp{Group: dcpConfig.DCPGroup{Name: "g"}}}}
+	fk := &fakeKafkaClient{}
+
+	// mdFunc returning non-nil metadata sets it on dcpClient.
+	var dummyMd dcpMetadata.Metadata
+	closer, err := configureMetadata(fk, "custom", nil, fd.cfg, fd, connectorOptions{
+		mdFunc: func(dcpCouchbase.Client) dcpMetadata.Metadata {
+			dummyMd = &stubMetadata{}
+			return dummyMd
+		},
+	})
+	if err != nil || closer != nil || fd.setMd != dummyMd {
+		t.Fatalf("unexpected mdFunc result: closer=%v err=%v setMd=%v", closer, err, fd.setMd)
+	}
+
+	// Default builtin metadata type returns nil, nil.
+	if closer, err := configureMetadata(fk, "couchbase", nil, fd.cfg, fd, connectorOptions{}); err != nil || closer != nil {
+		t.Fatalf("expected nil, nil for couchbase metadata, got %v, %v", closer, err)
+	}
+
+	// Missing topic for kafka metadata returns wrapped error.
+	if _, err := configureMetadata(fk, MetadataTypeKafka, map[string]string{}, fd.cfg, fd, connectorOptions{}); err == nil {
+		t.Fatal("expected kafka metadata error when topic missing")
+	}
+
+	// Connect metadata with nil client fails cleanly.
+	if _, err := configureMetadata(nil, MetadataTypeConnect, map[string]string{"topic": "ct"}, fd.cfg, fd, connectorOptions{}); err == nil {
+		t.Fatal("expected connect metadata error for nil client")
+	}
 }

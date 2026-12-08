@@ -390,4 +390,50 @@ func TestGetEndOffsetsRetriesTransientLeaderErrors(t *testing.T) {
 	if len(offsets) != 1 || offsets[0].FirstOffset != 0 || offsets[0].LastOffset != 5 || attempts != 4 {
 		t.Fatalf("unexpected offsets/attempts (%d): %+v", attempts, offsets)
 	}
+
+	// Non-transient error stops immediately without retrying.
+	nonTransAttempts := 0
+	cFail := newTestClientWithRoundTrip(func(_ context.Context, _ net.Addr, _ protocol.Message) (protocol.Message, error) {
+		nonTransAttempts++
+		return &listoffsets.Response{
+			Topics: []listoffsets.ResponseTopic{{
+				Topic: "cp",
+				Partitions: []listoffsets.ResponsePartition{{
+					Partition: 0,
+					ErrorCode: int16(kafka.TopicAuthorizationFailed),
+				}},
+			}},
+		}, nil
+	})
+	if _, err := cFail.GetEndOffsets("cp", []int{0}); err == nil || nonTransAttempts != 1 {
+		t.Fatalf("expected immediate failure without retry, attempts=%d err=%v", nonTransAttempts, err)
+	}
+
+	// Context cancellation aborts transient backoff wait promptly.
+	ctxCancel, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	cTrans := newTestClientWithRoundTrip(func(_ context.Context, _ net.Addr, _ protocol.Message) (protocol.Message, error) {
+		return &listoffsets.Response{
+			Topics: []listoffsets.ResponseTopic{{
+				Topic: "cp",
+				Partitions: []listoffsets.ResponsePartition{{
+					Partition: 0,
+					ErrorCode: int16(kafka.LeaderNotAvailable),
+				}},
+			}},
+		}, nil
+	})
+	if _, err := cTrans.GetEndOffsetsContext(ctxCancel, "cp", []int{0}); err == nil {
+		t.Fatal("expected error when context expires during transient offset retry")
+	}
+
+	// adminContext preserves an existing context deadline.
+	deadCtx, deadCancel := context.WithTimeout(context.Background(), 42*time.Millisecond)
+	defer deadCancel()
+	wantDead, _ := deadCtx.Deadline()
+	gotDeadCtx, gotDeadCancel := c.adminContext(deadCtx)
+	defer gotDeadCancel()
+	if gotDead, _ := gotDeadCtx.Deadline(); !gotDead.Equal(wantDead) {
+		t.Fatalf("expected adminContext to preserve caller deadline")
+	}
 }

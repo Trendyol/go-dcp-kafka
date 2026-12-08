@@ -2,6 +2,7 @@ package producer
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/segmentio/kafka-go"
@@ -74,19 +75,21 @@ type pendingAckEntry struct {
 //   - per-(topic, key) write ordering via activeKeys conflict waiting, and
 //   - FIFO at-least-once offset acknowledgment via pendingAcks.
 type producerPipeline struct {
-	cond           *sync.Cond
-	activeKeys     map[string]int
-	freeSlots      []*batchSlot
-	pendingAcks    []*pendingAckEntry
-	fatalErr       any
-	pendingHead    int
-	peakActiveKeys int
-	maxInFlight    int
-	inFlight       int
-	inMapping      int
-	mu             sync.Mutex
-	acking         bool
-	canceled       bool
+	cond                 *sync.Cond
+	activeKeys           map[string]int
+	freeSlots            []*batchSlot
+	pendingAcks          []*pendingAckEntry
+	fatalErr             any
+	pendingHead          int
+	peakActiveKeys       int
+	maxInFlight          int
+	inFlight             int
+	inMapping            int
+	mu                   sync.Mutex
+	slotWaitTotal        atomic.Uint64
+	keyConflictWaitTotal atomic.Uint64
+	acking               bool
+	canceled             bool
 }
 
 func newProducerPipeline(maxInFlight int) *producerPipeline {
@@ -103,8 +106,14 @@ func (p *producerPipeline) pendingLenLocked() int {
 	return len(p.pendingAcks) - p.pendingHead
 }
 
-func (p *producerPipeline) popPendingLocked() *pendingAckEntry {
-	head := p.pendingAcks[p.pendingHead]
+func (p *producerPipeline) pendingCount() int {
+	p.mu.Lock()
+	n := p.pendingLenLocked()
+	p.mu.Unlock()
+	return n
+}
+
+func (p *producerPipeline) popPendingLocked() {
 	p.pendingAcks[p.pendingHead] = nil
 	p.pendingHead++
 	if p.pendingHead == len(p.pendingAcks) {
@@ -120,7 +129,6 @@ func (p *producerPipeline) popPendingLocked() *pendingAckEntry {
 		p.pendingAcks = p.pendingAcks[:rem]
 		p.pendingHead = 0
 	}
-	return head
 }
 
 func (p *producerPipeline) clearPendingLocked() {
@@ -202,8 +210,18 @@ func (p *producerPipeline) recycleSlot(slot *batchSlot, sizeLimit int) {
 
 func (p *producerPipeline) submit(b *Batch, slot *batchSlot, ackFn, commitFn func(), releaseMapping bool) bool {
 	p.mu.Lock()
-	for p.fatalErr == nil && !p.canceled && !b.isClosed() &&
-		(p.inFlight >= p.maxInFlight || p.hasKeyConflictLocked(slot.batchKeys)) {
+	for p.fatalErr == nil && !p.canceled && !b.isClosed() {
+		slotBusy := p.inFlight >= p.maxInFlight
+		keyBusy := p.hasKeyConflictLocked(slot.batchKeys)
+		if !slotBusy && !keyBusy {
+			break
+		}
+		if slotBusy {
+			p.slotWaitTotal.Add(1)
+		}
+		if keyBusy {
+			p.keyConflictWaitTotal.Add(1)
+		}
 		p.cond.Wait()
 	}
 	if p.fatalErr != nil {

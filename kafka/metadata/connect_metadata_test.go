@@ -3,9 +3,11 @@ package metadata
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
@@ -160,6 +162,108 @@ func TestConnectMetadataSaveLoadClearAndIsolation(t *testing.T) {
 	_ = cm.Close()
 	if fw.closed.Load() != 1 {
 		t.Fatalf("expected writer closed once")
+	}
+}
+
+func TestConnectMetadataLoadEdgeCasesAndNilWriter(t *testing.T) {
+	// Empty vbIDs returns empty state and exist=false without querying Kafka.
+	cmEmpty := &connectMetadata{groupName: "g", bucketName: "b", topic: "connect-offsets"}
+	st, exist, err := cmEmpty.LoadContext(context.Background(), nil, "uuid")
+	if err != nil || exist || st == nil {
+		t.Fatalf("expected empty state for nil vbIDs, got st=%v exist=%v err=%v", st, exist, err)
+	}
+
+	// Nil writer returns error on SaveContext and ClearContext (non-empty); empty ClearContext is no-op.
+	if err := cmEmpty.ClearContext(context.Background(), nil); err != nil {
+		t.Fatalf("expected nil on empty ClearContext, got %v", err)
+	}
+	if err := cmEmpty.ClearContext(context.Background(), []uint16{0}); err == nil {
+		t.Fatal("expected error on ClearContext with nil writer")
+	}
+	if err := cmEmpty.SaveContext(
+		context.Background(),
+		map[uint16]*models.CheckpointDocument{0: sampleCheckpoint(1, 1, "uuid")},
+		map[uint16]bool{0: true},
+		"uuid",
+	); err == nil {
+		t.Fatal("expected error on SaveContext with nil writer")
+	}
+
+	// Unrequested vbID ignored, malformed JSON & null JSON produce Corrupted=true.
+	cl := &fakeMetadataClient{
+		partitions: []int{0},
+		endOffsets: []kafka.PartitionOffsets{{Partition: 0, FirstOffset: 0, LastOffset: 3}},
+	}
+	cm := &connectMetadata{
+		kafkaClient: cl,
+		topic:       "connect-offsets",
+		groupName:   "g",
+		bucketName:  "b",
+		readerFactory: func(string, int, int64) topicMessageReader {
+			return &fakeTopicReader{
+				msgs: []kafka.Message{
+					{Partition: 0, Offset: 0, Key: []byte(`["g",{"bucket":"b","partition":"9"}]`), Value: []byte(`{"bySeqno":99}`)},
+					{Partition: 0, Offset: 1, Key: []byte(`["g",{"bucket":"b","partition":"1"}]`), Value: []byte(`{bad-json`)},
+					{Partition: 0, Offset: 2, Key: []byte(`["g",{"bucket":"b","partition":"2"}]`), Value: []byte(`null`)},
+				},
+			}
+		},
+	}
+	st2, exist2, err := cm.Load([]uint16{1, 2}, "uuid")
+	if err != nil || exist2 {
+		t.Fatalf("expected exist=false err=nil for corrupt-only entries, got exist=%v err=%v", exist2, err)
+	}
+	if _, leaked := st2.Load(9); leaked {
+		t.Fatal("unrequested vb9 leaked into connect state")
+	}
+	for _, vb := range []uint16{1, 2} {
+		doc, ok := st2.Load(vb)
+		if !ok || !doc.Corrupted || doc.Checkpoint.SeqNo != 0 {
+			t.Fatalf("expected vb%d Corrupted=true SeqNo=0, got %+v", vb, doc)
+		}
+	}
+
+	// Reader error propagates from LoadContext.
+	cmErr := &connectMetadata{
+		kafkaClient: &fakeMetadataClient{partitionsErr: errors.New("broker error")},
+		topic:       "connect-offsets",
+		groupName:   "g",
+		bucketName:  "b",
+	}
+	if _, _, err := cmErr.Load([]uint16{0}, "uuid"); err == nil {
+		t.Fatal("expected partition error propagated from LoadContext")
+	}
+
+	// withDefaultTimeout preserves existing deadline and handles nil context.
+	existing, cancelExisting := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelExisting()
+	dOrig, _ := existing.Deadline()
+	gotCtx, cancelGot := withDefaultTimeout(existing, time.Hour)
+	defer cancelGot()
+	dGot, _ := gotCtx.Deadline()
+	if !dGot.Equal(dOrig) {
+		t.Fatalf("expected existing deadline preserved, got %v vs %v", dGot, dOrig)
+	}
+	//nolint:staticcheck // SA1012: intentionally verifies nil-context defensive guard
+	nilCtx, cancelNil := withDefaultTimeout(nil, time.Second)
+	defer cancelNil()
+	if _, ok := nilCtx.Deadline(); !ok {
+		t.Fatal("expected deadline attached for nil context")
+	}
+
+	// shouldReplaceEntry & recordCheckpointEntry keep newer cross-partition entry and ignore older.
+	tOld := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tNew := tOld.Add(time.Second)
+	loaded := make(map[uint16]loadedCheckpointEntry)
+	recordCheckpointEntry(loaded, 0, kafka.Message{Partition: 1, Offset: 10, Time: tNew}, sampleCheckpoint(20, 1, "u"), false)
+	recordCheckpointEntry(loaded, 0, kafka.Message{Partition: 0, Offset: 99, Time: tOld}, sampleCheckpoint(5, 1, "u"), false)
+	if loaded[0].doc.Checkpoint.SeqNo != 20 {
+		t.Fatalf("expected older cross-partition entry ignored, got seq=%d", loaded[0].doc.Checkpoint.SeqNo)
+	}
+	// Tie-break equal timestamp on higher partition.
+	recordCheckpointEntry(loaded, 0, kafka.Message{Partition: 2, Offset: 1, Time: tNew}, sampleCheckpoint(30, 1, "u"), false)
+	if loaded[0].doc.Checkpoint.SeqNo != 30 {
+		t.Fatalf("expected higher partition to win equal timestamp tie, got seq=%d", loaded[0].doc.Checkpoint.SeqNo)
 	}
 }
 

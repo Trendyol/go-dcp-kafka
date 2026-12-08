@@ -207,4 +207,62 @@ func TestRejectionLogMarshaledPayloadBoundedUnderJSONEscaping(t *testing.T) {
 	if got := len(truncateString(strings.Repeat("a", 100), 5)); got > 5 {
 		t.Fatalf("truncateString small maxBytes exceeded: %d > 5", got)
 	}
+	if got := truncateString("abc", 0); got != "" {
+		t.Fatalf("expected empty string for maxBytes=0, got %q", got)
+	}
+	// Multi-byte UTF-8 boundary truncation for both small (<= indicator) and large maxBytes.
+	euro := strings.Repeat("€", 10) // 3 bytes each
+	smallCut := truncateString(euro, 5)
+	if !utf8.ValidString(smallCut) || len(smallCut) > 5 {
+		t.Fatalf("invalid small UTF-8 truncation: %q", smallCut)
+	}
+	largeCut := truncateString(strings.Repeat("€", 30), len(rejectionTruncatedIndicator)+5)
+	if !utf8.ValidString(largeCut) || !strings.HasSuffix(largeCut, rejectionTruncatedIndicator) {
+		t.Fatalf("invalid large UTF-8 truncation: %q", largeCut)
+	}
+
+	// OnSuccess is a safe no-op; writeTimeout respects configured WriteTimeout.
+	h.OnSuccess(&SinkResponseHandlerContext{})
+	if h.writeTimeout() != defaultRejectionLogTimeout {
+		t.Fatalf("expected default writeTimeout, got %v", h.writeTimeout())
+	}
+	h.Config.WriteTimeout = 7 * time.Second
+	if h.writeTimeout() != 7*time.Second {
+		t.Fatalf("expected configured writeTimeout 7s, got %v", h.writeTimeout())
+	}
+
+	// context.Canceled from writer remains unwrap-compatible when OnError panics.
+	fw.err = context.Canceled
+	func() {
+		defer func() {
+			r := recover()
+			err, ok := r.(error)
+			if !ok || !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected panic wrapping context.Canceled, got %T %v", r, r)
+			}
+		}()
+		h.OnError(&SinkResponseHandlerContext{
+			Message: &message.KafkaMessage{Topic: "orders", Key: []byte("k-cancel")},
+			Err:     errors.New("canceled"),
+		})
+	}()
+
+	// marshalBoundedRejectionLog breaks cleanly when limit hits 0 (e.g. huge Key/Error).
+	oversized := RejectionLog{
+		Topic: "t",
+		Error: strings.Repeat("e", maxRejectionLogPayloadBytes),
+		Value: "tiny",
+	}
+	if _, err := marshalBoundedRejectionLog(oversized); err != nil {
+		t.Fatalf("unexpected marshal error: %v", err)
+	}
+
+	okCnt, errCnt, truncCnt := h.SnapshotRejectionMetrics()
+	if okCnt != 1 || errCnt != 1 || truncCnt != 1 {
+		t.Fatalf("expected rejection metrics ok=1 err=1 trunc=1, got ok=%d err=%d trunc=%d", okCnt, errCnt, truncCnt)
+	}
+	var nilHandler *RejectionLogSinkResponseHandler
+	if a, b, c := nilHandler.SnapshotRejectionMetrics(); a != 0 || b != 0 || c != 0 {
+		t.Fatalf("expected zero metrics from nil handler, got %d/%d/%d", a, b, c)
+	}
 }

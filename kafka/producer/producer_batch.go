@@ -40,56 +40,82 @@ type messageWriter interface {
 }
 
 type Batch struct {
-	latestEventTime          time.Time
-	sinkResponseHandler      gKafka.SinkResponseHandler
-	batchTicker              *time.Ticker
-	batchCommitTicker        *time.Ticker
-	Writer                   *kafka.Writer
-	writerOverride           messageWriter
-	dcpCheckpointCommit      func()
-	metric                   *Metric
-	pipeline                 *producerPipeline
-	stopCh                   chan struct{}
-	reqCtx                   context.Context
-	reqCancel                context.CancelFunc
-	topicSuccessCounter      map[string]int64
-	topicErrorCounter        map[string]int64
-	messages                 []kafka.Message
-	pendingAcks              []func()
-	processLatencyHist       latencyHistogram
-	batchProduceHist         latencyHistogram
-	currentMessageBytes      int64
-	lastBatchSize            int64
-	lastBatchByteSize        int64
-	batchTickerDuration      time.Duration
-	commitTickerDuration     time.Duration
-	shutdownDrainTimeout     time.Duration
-	batchLimit               int
-	batchBytes               int64
-	concurrentRequest        int
-	batchInFlight            atomic.Int64
-	batchRequestSuccessTotal atomic.Uint64
-	batchRequestErrorTotal   atomic.Uint64
-	flushLock                sync.Mutex
-	commitMu                 sync.Mutex
-	loopMu                   sync.Mutex
-	loopsWG                  sync.WaitGroup
-	metricMu                 sync.Mutex
-	syncFatalMu              sync.Mutex
-	syncFatal                any
-	closeOnce                sync.Once
-	writerCloseOnce          sync.Once
-	writerCloseErr           error
-	hasUncommittedAcks       atomic.Bool
-	commitLoopRunning        atomic.Bool
-	batchLoopRunning         atomic.Bool
-	forceCommit              atomic.Bool
-	stopping                 atomic.Bool
-	shuttingDown             atomic.Bool
-	explicitClose            atomic.Bool
-	syncCanceled             atomic.Bool
-	closing                  atomic.Bool
-	isDcpRebalancing         bool
+	latestEventTime            time.Time
+	sinkResponseHandler        gKafka.SinkResponseHandler
+	batchTicker                *time.Ticker
+	batchCommitTicker          *time.Ticker
+	Writer                     *kafka.Writer
+	writerOverride             messageWriter
+	dcpCheckpointCommit        func()
+	metric                     *Metric
+	pipeline                   *producerPipeline
+	writerFactory              func() *kafka.Writer
+	extraWriters               []*kafka.Writer
+	idleExtraWriters           []*kafka.Writer
+	writerPoolMu               sync.Mutex
+	primaryWriterUsed          bool
+	writersClosed              bool
+	stopCh                     chan struct{}
+	reqCtx                     context.Context
+	reqCancel                  context.CancelFunc
+	topicSuccessCounter        map[string]topicStat
+	topicErrorCounter          map[string]topicStat
+	messages                   []kafka.Message
+	pendingAcks                []func()
+	processLatencyHist         latencyHistogram
+	batchProduceHist           latencyHistogram
+	mapperDurationHist         latencyHistogram
+	checkpointCommitHist       latencyHistogram
+	currentMessageBytes        int64
+	lastBatchSize              int64
+	lastBatchByteSize          int64
+	batchTickerDuration        time.Duration
+	commitTickerDuration       time.Duration
+	shutdownDrainTimeout       time.Duration
+	batchLimit                 int
+	batchBytes                 int64
+	concurrentRequest          int
+	batchInFlight              atomic.Int64
+	lastProduceTimeUnixNano    atomic.Int64
+	batchRequestSuccessTotal   atomic.Uint64
+	batchRequestErrorTotal     atomic.Uint64
+	batchSplitTotal            atomic.Uint64
+	batchFlushSizeTotal        atomic.Uint64
+	batchFlushBytesTotal       atomic.Uint64
+	batchFlushBatchEndTotal    atomic.Uint64
+	batchFlushTickerTotal      atomic.Uint64
+	batchFlushShutdownTotal    atomic.Uint64
+	errMessageTooLargeTotal    atomic.Uint64
+	errTimeoutTotal            atomic.Uint64
+	errAuthorizationTotal      atomic.Uint64
+	errLeaderNotAvailableTotal atomic.Uint64
+	errCanceledTotal           atomic.Uint64
+	errOtherTotal              atomic.Uint64
+	dcpEventMutationTotal      atomic.Uint64
+	dcpEventDeletionTotal      atomic.Uint64
+	dcpEventExpirationTotal    atomic.Uint64
+	eventSkippedTotal          atomic.Uint64
+	checkpointCommitTotal      atomic.Uint64
+	flushLock                  sync.Mutex
+	commitMu                   sync.Mutex
+	loopMu                     sync.Mutex
+	loopsWG                    sync.WaitGroup
+	metricMu                   sync.Mutex
+	syncFatalMu                sync.Mutex
+	syncFatal                  any
+	closeOnce                  sync.Once
+	writerCloseOnce            sync.Once
+	writerCloseErr             error
+	hasUncommittedAcks         atomic.Bool
+	commitLoopRunning          atomic.Bool
+	batchLoopRunning           atomic.Bool
+	forceCommit                atomic.Bool
+	stopping                   atomic.Bool
+	shuttingDown               atomic.Bool
+	explicitClose              atomic.Bool
+	syncCanceled               atomic.Bool
+	closing                    atomic.Bool
+	isDcpRebalancing           bool
 }
 
 func newBatch(
@@ -112,8 +138,8 @@ func newBatch(
 		reqCtx:               reqCtx,
 		reqCancel:            reqCancel,
 		metric:               &Metric{},
-		topicSuccessCounter:  make(map[string]int64),
-		topicErrorCounter:    make(map[string]int64),
+		topicSuccessCounter:  make(map[string]topicStat),
+		topicErrorCounter:    make(map[string]topicStat),
 		messages:             make([]kafka.Message, 0, initialCap),
 		Writer:               writer,
 		batchLimit:           batchLimit,
@@ -136,6 +162,85 @@ func (b *Batch) activeWriter() messageWriter {
 		return nil
 	}
 	return b.Writer
+}
+
+// acquireWriter returns a messageWriter for exclusive use by a single in-flight
+// WriteMessages call. Giving each concurrent pipeline slot its own *kafka.Writer
+// (sharing the same kafka.Transport connection pool and metadata cache) prevents
+// kafka-go's partitionWriter from coalescing concurrent pre-sized batches into a
+// single RecordBatch exceeding producerBatchBytes / broker message.max.bytes.
+func (b *Batch) acquireWriter() (messageWriter, func()) {
+	if b.writerOverride != nil {
+		return b.writerOverride, nil
+	}
+	if b.Writer == nil {
+		return nil, nil
+	}
+	if b.concurrentRequest <= 1 || b.writerFactory == nil {
+		return b.Writer, nil
+	}
+
+	b.writerPoolMu.Lock()
+	if b.writersClosed {
+		b.writerPoolMu.Unlock()
+		return nil, nil
+	}
+	if !b.primaryWriterUsed {
+		b.primaryWriterUsed = true
+		w := b.Writer
+		b.writerPoolMu.Unlock()
+		return w, func() {
+			b.writerPoolMu.Lock()
+			b.primaryWriterUsed = false
+			b.writerPoolMu.Unlock()
+		}
+	}
+	if n := len(b.idleExtraWriters); n > 0 {
+		w := b.idleExtraWriters[n-1]
+		b.idleExtraWriters[n-1] = nil
+		b.idleExtraWriters = b.idleExtraWriters[:n-1]
+		b.writerPoolMu.Unlock()
+		return w, func() {
+			b.writerPoolMu.Lock()
+			if !b.writersClosed {
+				b.idleExtraWriters = append(b.idleExtraWriters, w)
+			}
+			b.writerPoolMu.Unlock()
+		}
+	}
+	b.writerPoolMu.Unlock()
+
+	w := b.writerFactory()
+	if w == nil {
+		return nil, nil
+	}
+	b.writerPoolMu.Lock()
+	if b.writersClosed {
+		b.writerPoolMu.Unlock()
+		_ = w.Close()
+		return nil, nil
+	}
+	b.extraWriters = append(b.extraWriters, w)
+	b.writerPoolMu.Unlock()
+	return w, func() {
+		b.writerPoolMu.Lock()
+		if !b.writersClosed {
+			b.idleExtraWriters = append(b.idleExtraWriters, w)
+		}
+		b.writerPoolMu.Unlock()
+	}
+}
+
+func (b *Batch) writerPoolSize() int64 {
+	if b.writerOverride != nil {
+		return 1
+	}
+	b.writerPoolMu.Lock()
+	defer b.writerPoolMu.Unlock()
+	if b.writersClosed || b.Writer == nil {
+		return 0
+	}
+	return 1 + int64(len(b.extraWriters))
 }
 
 func (b *Batch) requestContext() context.Context {
@@ -291,6 +396,9 @@ func (b *Batch) isSyncHalted() bool {
 }
 
 func (b *Batch) hasFatalErr() bool {
+	if b == nil {
+		return false
+	}
 	if b.peekSyncFatal() != nil {
 		return true
 	}
@@ -449,7 +557,9 @@ func (b *Batch) runCommit(commitFn func()) {
 	if !b.hasUncommittedAcks.Swap(false) {
 		return
 	}
+	start := time.Now()
 	fn()
+	b.recordCheckpointCommit(time.Since(start))
 }
 
 // Drain waits for all in-flight pipelined produce requests and acks to finish,
@@ -511,6 +621,7 @@ func (b *Batch) Close() {
 		// Flush any buffered legacy messages before shutting down.
 		b.flushLock.Lock()
 		if len(b.messages) > 0 && !b.isDcpRebalancing && !b.syncCanceled.Load() && b.peekSyncFatal() == nil {
+			b.recordFlushReason(flushReasonShutdown)
 			b.flushLocked(true)
 		}
 		b.clearBufferLocked()
@@ -529,8 +640,22 @@ func (b *Batch) closeWriter() error {
 		return nil
 	}
 	b.writerCloseOnce.Do(func() {
+		b.writerPoolMu.Lock()
+		b.writersClosed = true
+		extras := b.extraWriters
+		b.extraWriters = nil
+		b.idleExtraWriters = nil
+		b.writerPoolMu.Unlock()
 		if w := b.activeWriter(); w != nil {
 			b.writerCloseErr = w.Close()
+		}
+		for _, ew := range extras {
+			if ew == nil {
+				continue
+			}
+			if err := ew.Close(); err != nil && b.writerCloseErr == nil {
+				b.writerCloseErr = err
+			}
 		}
 	})
 	return b.writerCloseErr
@@ -577,37 +702,24 @@ func (b *Batch) clearBufferLocked() {
 	b.latestEventTime = time.Time{}
 }
 
-func (b *Batch) wouldExceedLimit(addCount int, addBytes int64) bool {
-	if b.batchLimit > 0 && len(b.messages)+addCount > b.batchLimit {
-		return true
+func (b *Batch) preAppendLimitReason(count int, currentBytes, addBytes int64) (flushReason, bool) {
+	if b.batchLimit > 0 && count+1 > b.batchLimit {
+		return flushReasonSize, true
 	}
-	if b.batchBytes > 0 && nextBatchBytes(b.currentMessageBytes, addBytes) > b.batchBytes {
-		return true
+	if b.batchBytes > 0 && nextBatchBytes(currentBytes, addBytes) > b.batchBytes {
+		return flushReasonBytes, true
 	}
-	return false
+	return 0, false
 }
 
-func (b *Batch) shouldFlush(count int, totalBytes int64) bool {
+func (b *Batch) postAppendFlushReason(count int, totalBytes int64) (flushReason, bool) {
 	if b.batchLimit > 0 && count >= b.batchLimit {
-		return true
+		return flushReasonSize, true
 	}
 	if b.batchBytes > 0 && totalBytes >= b.batchBytes {
-		return true
+		return flushReasonBytes, true
 	}
-	return false
-}
-
-func (b *Batch) slotWouldExceedLimit(slot *batchSlot, addBytes int64) bool {
-	if len(slot.messages) == 0 {
-		return false
-	}
-	if b.batchLimit > 0 && len(slot.messages)+1 > b.batchLimit {
-		return true
-	}
-	if b.batchBytes > 0 && nextBatchBytes(slot.byteSize, addBytes) > b.batchBytes {
-		return true
-	}
-	return false
+	return 0, false
 }
 
 // AddMessages appends messages to the batch in legacy single-event mode,
@@ -640,10 +752,13 @@ func (b *Batch) AddMessages(ctx *models.ListenerContext, messages []kafka.Messag
 	lastIdx := len(messages) - 1
 	for i, msg := range messages {
 		msgBytes := messageSize(msg)
-		if len(b.messages) > 0 && b.wouldExceedLimit(1, msgBytes) {
-			b.flushLocked(false)
-			if b.isSyncHalted() {
-				return
+		if len(b.messages) > 0 {
+			if reason, exceed := b.preAppendLimitReason(len(b.messages), b.currentMessageBytes, msgBytes); exceed {
+				b.recordFlushReason(reason)
+				b.flushLocked(false)
+				if b.isSyncHalted() {
+					return
+				}
 			}
 		}
 
@@ -656,7 +771,8 @@ func (b *Batch) AddMessages(ctx *models.ListenerContext, messages []kafka.Messag
 			b.pendingAcks = append(b.pendingAcks, ctx.Ack)
 		}
 
-		if b.shouldFlush(len(b.messages), b.currentMessageBytes) {
+		if reason, flush := b.postAppendFlushReason(len(b.messages), b.currentMessageBytes); flush {
+			b.recordFlushReason(reason)
 			b.flushLocked(false)
 			if b.isSyncHalted() {
 				return
@@ -673,6 +789,7 @@ func (b *Batch) FlushMessages() {
 		return
 	}
 	if len(b.messages) > 0 {
+		b.recordFlushReason(flushReasonTicker)
 		b.flushLocked(false)
 		return
 	}
@@ -744,16 +861,6 @@ func (b *Batch) ProcessBatch(
 	b.processBatchSync(count, mapAt, ackFn, commitFn)
 }
 
-func (b *Batch) chunkWouldExceedLimit(chunkLen int, chunkBytes, addBytes int64) bool {
-	if chunkLen == 0 {
-		return false
-	}
-	if b.batchLimit > 0 && chunkLen+1 > b.batchLimit {
-		return true
-	}
-	return b.batchBytes > 0 && nextBatchBytes(chunkBytes, addBytes) > b.batchBytes
-}
-
 func (b *Batch) executeSyncChunk(chunk []kafka.Message, chunkBytes int64, latestTime time.Time) bool {
 	if len(chunk) == 0 {
 		return true
@@ -795,7 +902,11 @@ func (b *Batch) processBatchSync(
 	var chunkBytes int64
 	var latestTime time.Time
 
-	flushChunk := func() bool {
+	flushChunk := func(reason flushReason) bool {
+		if len(chunk) == 0 {
+			return true
+		}
+		b.recordFlushReason(reason)
 		ok := b.executeSyncChunk(chunk, chunkBytes, latestTime)
 		clear(chunk)
 		chunk = chunk[:0]
@@ -807,21 +918,23 @@ func (b *Batch) processBatchSync(
 		evTime, msgs := mapAt(i)
 		for _, msg := range msgs {
 			msgBytes := messageSize(msg)
-			if b.chunkWouldExceedLimit(len(chunk), chunkBytes, msgBytes) && !flushChunk() {
-				return
+			if len(chunk) > 0 {
+				if reason, exceed := b.preAppendLimitReason(len(chunk), chunkBytes, msgBytes); exceed && !flushChunk(reason) {
+					return
+				}
 			}
 			chunk = append(chunk, msg)
 			chunkBytes = nextBatchBytes(chunkBytes, msgBytes)
 			if !evTime.IsZero() {
 				latestTime = evTime
 			}
-			if b.shouldFlush(len(chunk), chunkBytes) && !flushChunk() {
+			if reason, flush := b.postAppendFlushReason(len(chunk), chunkBytes); flush && !flushChunk(reason) {
 				return
 			}
 		}
 	}
 
-	if !flushChunk() {
+	if !flushChunk(flushReasonBatchEnd) {
 		return
 	}
 
@@ -831,6 +944,22 @@ func (b *Batch) processBatchSync(
 	if ackFn != nil || commitFn != nil {
 		b.commitAfterAck(commitFn)
 	}
+}
+
+func (b *Batch) rotateFullSlot(slot *batchSlot, addBytes int64) (*batchSlot, bool, bool) {
+	if len(slot.messages) == 0 {
+		return slot, false, true
+	}
+	reason, exceed := b.preAppendLimitReason(len(slot.messages), slot.byteSize, addBytes)
+	if !exceed {
+		return slot, false, true
+	}
+	b.recordFlushReason(reason)
+	if !b.pipeline.submit(b, slot, nil, nil, false) {
+		return nil, false, false
+	}
+	next, ok := b.pipeline.acquireSlot(b, b.batchLimit)
+	return next, true, ok
 }
 
 func (b *Batch) processBatchPipelined(
@@ -864,23 +993,24 @@ func (b *Batch) processBatchPipelined(
 		evTime, msgs := mapAt(i)
 		for _, msg := range msgs {
 			msgBytes := messageSize(msg)
-			if b.slotWouldExceedLimit(slot, msgBytes) {
-				cur := slot
-				slot = nil
-				if !b.pipeline.submit(b, cur, nil, nil, false) {
-					return
-				}
+			var rotated bool
+			slot, rotated, ok = b.rotateFullSlot(slot, msgBytes)
+			if !ok {
+				return
+			}
+			if rotated {
 				submitted++
-				slot, ok = b.pipeline.acquireSlot(b, b.batchLimit)
-				if !ok {
-					return
-				}
 			}
 			slot.add(msg, msgBytes, evTime)
 		}
 	}
 
 	if len(slot.messages) > 0 {
+		reason := flushReasonBatchEnd
+		if r, full := b.postAppendFlushReason(len(slot.messages), slot.byteSize); full {
+			reason = r
+		}
+		b.recordFlushReason(reason)
 		cur := slot
 		slot = nil
 		mappingActive = false
@@ -914,12 +1044,15 @@ func (b *Batch) executeMessagesSafe(msgs []kafka.Message, estBytes int64, eventT
 	return nil, b.executeMessages(msgs, estBytes, eventTime)
 }
 
-func countTopics(msgs []kafka.Message) map[string]int64 {
-	counts := make(map[string]int64)
+func countTopicStats(msgs []kafka.Message) map[string]topicStat {
+	stats := make(map[string]topicStat)
 	for i := range msgs {
-		counts[msgs[i].Topic]++
+		st := stats[msgs[i].Topic]
+		st.count++
+		st.bytes += messageSize(msgs[i])
+		stats[msgs[i].Topic] = st
 	}
-	return counts
+	return stats
 }
 
 type pendingChunk struct {
@@ -927,7 +1060,8 @@ type pendingChunk struct {
 	bytes int64
 }
 
-func appendSplitChunks(stack []pendingChunk, msgs []kafka.Message) []pendingChunk {
+func (b *Batch) appendSplitChunks(stack []pendingChunk, msgs []kafka.Message) []pendingChunk {
+	b.batchSplitTotal.Add(1)
 	mid := len(msgs) / 2
 	left := msgs[:mid]
 	right := msgs[mid:]
@@ -945,8 +1079,9 @@ func appendSplitChunks(stack []pendingChunk, msgs []kafka.Message) []pendingChun
 }
 
 func (b *Batch) finalizeMessageOutcome(ctx context.Context, msg kafka.Message, err error) {
+	msgBytes := messageSize(msg)
 	if err == nil {
-		b.recordTopicOutcome(msg.Topic, true)
+		b.recordTopicOutcomeBytes(msg.Topic, msgBytes, true)
 		if b.sinkResponseHandler != nil {
 			b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
 				Context: ctx,
@@ -956,7 +1091,7 @@ func (b *Batch) finalizeMessageOutcome(ctx context.Context, msg kafka.Message, e
 		}
 		return
 	}
-	b.recordTopicOutcome(msg.Topic, false)
+	b.recordTopicOutcomeBytes(msg.Topic, msgBytes, false)
 	if b.sinkResponseHandler != nil {
 		b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
 			Context: ctx,
@@ -1017,7 +1152,7 @@ func (b *Batch) handleFlushError(
 	case errors.As(err, &writeErrors):
 		if toSplit, handled := b.trySplitWriteErrors(reqCtx, pending, writeErrors); handled {
 			if len(toSplit) > 1 {
-				return appendSplitChunks(stack, toSplit)
+				return b.appendSplitChunks(stack, toSplit)
 			}
 			return stack
 		}
@@ -1033,26 +1168,29 @@ func (b *Batch) handleFlushError(
 			return stack
 		}
 	case errors.Is(err, kafka.MessageSizeTooLarge) && len(pending) > 1:
-		return appendSplitChunks(stack, pending)
+		return b.appendSplitChunks(stack, pending)
 	default:
 		if b.sinkResponseHandler != nil {
-			b.recordBatchTopicOutcomes(countTopics(pending), false)
+			b.recordBatchTopicStats(countTopicStats(pending), false)
 			logger.Log.Error("batch producer flush default error", "error", config.SanitizeURLCredentialsInText(err.Error()))
 			b.handleResponseError(reqCtx, pending, err)
 			return stack
 		}
 	}
 
-	b.recordBatchTopicOutcomes(countTopics(pending), false)
+	b.recordBatchTopicStats(countTopicStats(pending), false)
 	safeErr := fmt.Errorf("batch producer flush error: %s", config.SanitizeURLCredentialsInText(err.Error()))
 	logger.Log.Error("error while flush", "error", safeErr)
 	panic(fmt.Errorf("batch producer flush error: %w", err))
 }
 
 func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
-	w := b.activeWriter()
+	w, releaseWriter := b.acquireWriter()
 	if w == nil {
 		panic(errors.New("batch producer writer is nil"))
+	}
+	if releaseWriter != nil {
+		defer releaseWriter()
 	}
 
 	b.batchInFlight.Add(1)
@@ -1080,7 +1218,7 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 		b.recordProduceMetrics(elapsed, len(top.msgs), top.bytes, err)
 
 		if err == nil {
-			b.recordBatchTopicOutcomes(countTopics(top.msgs), true)
+			b.recordBatchTopicStats(countTopicStats(top.msgs), true)
 			if b.sinkResponseHandler != nil {
 				b.handleResponseSuccess(reqCtx, top.msgs)
 			}
@@ -1104,7 +1242,7 @@ func (b *Batch) handleWriteError(ctx context.Context, msgs []kafka.Message, writ
 			"errors", len(writeErrors),
 			"messages", len(msgs),
 		)
-		b.recordBatchTopicOutcomes(countTopics(msgs), false)
+		b.recordBatchTopicStats(countTopicStats(msgs), false)
 		b.handleResponseError(ctx, msgs, fallbackErr)
 		return
 	}
@@ -1151,7 +1289,7 @@ func (b *Batch) handleMessageTooLargeError(
 	if ctx.Err() != nil {
 		return nil
 	}
-	b.recordTopicOutcome(mTooLargeError.Message.Topic, false)
+	b.recordTopicOutcomeBytes(mTooLargeError.Message.Topic, messageSize(mTooLargeError.Message), false)
 	b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
 		Context: ctx,
 		Message: convertKafkaMessage(mTooLargeError.Message),
@@ -1177,7 +1315,7 @@ func (b *Batch) handleMessageTooLargeError(
 				skippedOversized = true
 				continue
 			}
-			b.recordTopicOutcome(msg.Topic, false)
+			b.recordTopicOutcomeBytes(msg.Topic, messageSize(msg), false)
 			b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
 				Context: ctx,
 				Message: convertKafkaMessage(msg),

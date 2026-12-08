@@ -192,17 +192,32 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 
 ## Exposed Metrics
 
-| Metric Name                                            | Type      | Labels          | Description |
-|--------------------------------------------------------|-----------|-----------------|-------------|
-| `cbgo_kafka_connector_latency_ms_current`              | Gauge     | —               | Latest end-to-end latency from Couchbase event time to Kafka produce completion (ms). |
-| `cbgo_kafka_connector_latency_seconds`                 | Histogram | —               | Histogram of end-to-end latency from Couchbase event time to Kafka produce completion (s). |
-| `cbgo_kafka_connector_batch_produce_latency_ms_current`| Gauge     | —               | Duration of the latest Kafka batch produce request (ms). |
-| `cbgo_kafka_connector_batch_produce_duration_seconds`  | Histogram | —               | Histogram of Kafka batch produce request duration (s). |
-| `cbgo_kafka_connector_batch_size_current`              | Gauge     | —               | Number of messages sent in the latest Kafka batch produce request. |
-| `cbgo_kafka_connector_batch_byte_size_current`         | Gauge     | —               | Estimated payload size in bytes sent in the latest Kafka batch produce request. |
-| `cbgo_kafka_connector_batch_in_flight_current`         | Gauge     | —               | Current number of Kafka batch produce requests in flight. |
-| `cbgo_kafka_connector_batch_request_total`             | Counter   | `result`        | Total Kafka batch produce requests completed (`success`, `error`). |
-| `cbgo_kafka_connector_message_total`                   | Counter   | `result`, `topic` | Total Kafka messages processed (`success`, `error`, capped at 1000 unique topics with `__other__` overflow). |
+| Metric Name                                             | Type      | Labels            | Description |
+|---------------------------------------------------------|-----------|-------------------|-------------|
+| `cbgo_kafka_connector_latency_ms_current`               | Gauge     | —                 | Latest end-to-end latency from Couchbase event time to Kafka produce completion (ms). |
+| `cbgo_kafka_connector_latency_seconds`                  | Histogram | —                 | Histogram of end-to-end latency from Couchbase event time to Kafka produce completion (s). |
+| `cbgo_kafka_connector_batch_produce_latency_ms_current` | Gauge     | —                 | Duration of the latest Kafka batch produce request (ms). |
+| `cbgo_kafka_connector_batch_produce_duration_seconds`   | Histogram | —                 | Histogram of Kafka batch produce request duration (s). |
+| `cbgo_kafka_connector_mapper_duration_seconds`          | Histogram | —                 | Histogram of time spent mapping DCP micro-batches into Kafka messages (s). |
+| `cbgo_kafka_connector_checkpoint_commit_duration_seconds` | Histogram | —               | Histogram of manual DCP checkpoint commit duration (s). |
+| `cbgo_kafka_connector_batch_size_current`               | Gauge     | —                 | Number of messages sent in the latest Kafka batch produce request. |
+| `cbgo_kafka_connector_batch_byte_size_current`          | Gauge     | —                 | Estimated RecordBatch v2 size in bytes sent in the latest Kafka batch produce request. |
+| `cbgo_kafka_connector_batch_in_flight_current`          | Gauge     | —                 | Current number of Kafka batch produce requests in flight. |
+| `cbgo_kafka_connector_pipeline_pending_acks_current`    | Gauge     | —                 | Current FIFO offset acknowledgment queue depth in the concurrent produce pipeline. |
+| `cbgo_kafka_connector_writer_pool_size_current`         | Gauge     | —                 | Current number of lazily allocated `*kafka.Writer` instances in the exclusive per-slot pool. |
+| `cbgo_kafka_connector_last_produce_timestamp_seconds`   | Gauge     | —                 | Unix timestamp (seconds) of the latest successful Kafka batch produce (`0` before first success). |
+| `cbgo_kafka_connector_batch_request_total`              | Counter   | `result`          | Total Kafka batch produce requests completed (`success`, `error`). |
+| `cbgo_kafka_connector_batch_flush_total`                | Counter   | `reason`          | Total Kafka batches flushed by trigger reason (`size`, `bytes`, `batch_end`, `ticker`, `shutdown`). |
+| `cbgo_kafka_connector_batch_split_total`                | Counter   | —                 | Total bisection splits triggered after broker `MessageSizeTooLarge` responses. |
+| `cbgo_kafka_connector_produce_error_total`              | Counter   | `reason`          | Total failed produce attempts by classified reason (`message_too_large`, `timeout`, `authorization`, `leader_not_available`, `canceled`, `other`). |
+| `cbgo_kafka_connector_dcp_event_total`                  | Counter   | `kind`            | Total DCP events received by kind (`mutation`, `deletion`, `expiration`). |
+| `cbgo_kafka_connector_event_skipped_total`              | Counter   | —                 | Total DCP events discarded by the mapper or with an unknown event kind. |
+| `cbgo_kafka_connector_pipeline_slot_wait_total`         | Counter   | —                 | Total times the concurrent pipeline waited for a free in-flight produce slot. |
+| `cbgo_kafka_connector_pipeline_key_conflict_wait_total` | Counter   | —                 | Total times the concurrent pipeline waited on an in-flight `(topic, key)` ordering conflict. |
+| `cbgo_kafka_connector_checkpoint_commit_total`          | Counter   | —                 | Total non-idle manual DCP checkpoint commits executed. |
+| `cbgo_kafka_connector_rejection_log_total`              | Counter   | `result`          | Total dead-letter records handled by `RejectionLogSinkResponseHandler` (`success`, `error`, `truncated`). |
+| `cbgo_kafka_connector_message_total`                    | Counter   | `result`, `topic` | Total Kafka messages processed (`success`, `error`, capped at 1000 unique topics with `__other__` overflow). |
+| `cbgo_kafka_connector_message_bytes_total`              | Counter   | `result`, `topic` | Total estimated RecordBatch v2 record bytes processed (`success`, `error`, capped at 1000 unique topics with `__other__` overflow). |
 
 All DCP metrics documented in [go-dcp](https://github.com/Trendyol/go-dcp#exposed-metrics) (as well as `prometheus.DefaultGatherer` metrics in `go-dcp v1.4.3`) are exposed automatically on `/metrics`.
 

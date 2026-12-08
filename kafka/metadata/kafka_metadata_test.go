@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -446,4 +447,62 @@ type roundRobinClient struct {
 
 func (*roundRobinClient) Producer(_ func([]kafka.Message, error)) *kafka.Writer {
 	return &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1"), Balancer: &kafka.RoundRobin{}}
+}
+
+func TestKafkaMetadataEdgeCasesAndPanicConstructor(t *testing.T) {
+	// NewKafkaMetadata panics on invalid config.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic from NewKafkaMetadata on missing topic")
+			}
+		}()
+		_ = NewKafkaMetadata(&fakeMetadataClient{}, map[string]string{}, "grp")
+	}()
+
+	// Empty vbIDs returns empty state cleanly without hitting Kafka.
+	km := &kafkaMetadata{groupName: "grp", topic: "cp"}
+	st, exist, err := km.LoadContext(context.Background(), nil, "u")
+	if err != nil || exist || st == nil {
+		t.Fatalf("expected empty state for empty vbIDs, got st=%v exist=%v err=%v", st, exist, err)
+	}
+	if err := km.ClearContext(context.Background(), nil); err != nil {
+		t.Fatalf("expected nil on empty ClearContext, got %v", err)
+	}
+	if err := km.ClearContext(context.Background(), []uint16{1}); err == nil {
+		t.Fatal("expected error on ClearContext with nil writer")
+	}
+	if err := km.SaveContext(
+		context.Background(),
+		map[uint16]*models.CheckpointDocument{1: sampleCheckpoint(1, 1, "u")},
+		map[uint16]bool{1: true},
+		"u",
+	); err == nil {
+		t.Fatal("expected error on SaveContext with nil writer")
+	}
+
+	// Malformed or overflowing vbID suffixes are rejected.
+	if _, ok := parseCheckpointVbID("grp:checkpoint:notanumber", "grp"); ok {
+		t.Fatal("expected non-numeric vbID rejected")
+	}
+	if _, ok := parseCheckpointVbID("grp:checkpoint:70000", "grp"); ok {
+		t.Fatal("expected uint16 overflow vbID rejected")
+	}
+	gotID, err := formatCheckpointID(42, "grp")
+	if err != nil || !strings.Contains(string(gotID), "42") {
+		t.Fatalf("unexpected formatCheckpointID: %q err=%v", gotID, err)
+	}
+
+	// End-offsets error propagates via LoadContext.
+	kmErr := &kafkaMetadata{
+		kafkaClient: &fakeMetadataClient{
+			partitions:    []int{0},
+			endOffsetsErr: errors.New("offsets boom"),
+		},
+		topic:     "cp",
+		groupName: "grp",
+	}
+	if _, _, err := kmErr.Load([]uint16{0}, "u"); err == nil {
+		t.Fatal("expected offset error propagated")
+	}
 }

@@ -335,11 +335,27 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, []sKafka.Me
 	return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped)
 }
 
+func countDCPEventKinds(items []models.BatchItem) (mutations, deletions, expirations uint64) {
+	for i := range items {
+		switch items[i].Kind {
+		case models.BatchEventMutation:
+			mutations++
+		case models.BatchEventDeletion:
+			deletions++
+		case models.BatchEventExpiration:
+			expirations++
+		}
+	}
+	return mutations, deletions, expirations
+}
+
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 {
 		return nil
 	}
 	origItems := batch.Items
+	mutations, deletions, expirations := countDCPEventKinds(origItems)
+	var skipped uint64
 	if c.batchMapper != nil {
 		listenerTrace, shouldFinish := c.startListenerTrace()
 		if shouldFinish {
@@ -351,7 +367,9 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 			Items: slices.Clone(origItems),
 			Bytes: batch.Bytes,
 		}
+		mapStart := time.Now()
 		mapped := c.batchMapper(view)
+		c.producer.RecordMapperDuration(time.Since(mapStart))
 		if len(mapped) > len(origItems) {
 			logger.Log.Warn(
 				"batch mapper returned more entries than batch items; ignoring trailing entries",
@@ -359,11 +377,15 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 				"items", len(origItems),
 			)
 		}
+		defer func() {
+			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+		}()
 		c.producer.ProcessBatch(
 			len(origItems),
 			func(i int) (time.Time, []sKafka.Message) {
 				item := &origItems[i]
-				if i >= len(mapped) {
+				if i >= len(mapped) || len(mapped[i]) == 0 {
+					skipped++
 					return item.EventTime, nil
 				}
 				return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped[i])
@@ -374,10 +396,21 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		return nil
 	}
 
+	var mapDur time.Duration
+	defer func() {
+		c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+		c.producer.RecordMapperDuration(mapDur)
+	}()
 	c.producer.ProcessBatch(
 		len(origItems),
 		func(i int) (time.Time, []sKafka.Message) {
-			return c.mapBatchItem(&origItems[i])
+			start := time.Now()
+			evTime, msgs := c.mapBatchItem(&origItems[i])
+			mapDur += time.Since(start)
+			if len(msgs) == 0 {
+				skipped++
+			}
+			return evTime, msgs
 		},
 		batch.Ack,
 		batch.Commit,
@@ -499,6 +532,8 @@ type connectorOptions struct {
 	customLogger        *slog.Logger
 	metricCollectors    []prometheus.Collector
 	loggerSet           bool
+	newDcpClientFn      func(*dcpConfig.Dcp, *config.Connector, int64, *connector, connectorOptions) (dcp.Dcp, error)
+	createKafkaClientFn func(*config.Connector) (kafka.Client, error)
 }
 
 func newDcpClient(
@@ -643,7 +678,11 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 		}
 	}()
 
-	dcpClient, err := newDcpClient(dcpCfg, c, maxBytes, conn, opts)
+	dcpFactory := opts.newDcpClientFn
+	if dcpFactory == nil {
+		dcpFactory = newDcpClient
+	}
+	dcpClient, err := dcpFactory(dcpCfg, c, maxBytes, conn, opts)
 	if err != nil {
 		logger.Log.Error("dcp error", "error", err)
 		return nil, err
@@ -655,7 +694,11 @@ func newConnector(cf any, opts connectorOptions) (Connector, error) {
 	}
 	printConfiguration(c.Kafka)
 
-	kafkaClient, err := createKafkaClient(c)
+	kafkaFactory := opts.createKafkaClientFn
+	if kafkaFactory == nil {
+		kafkaFactory = createKafkaClient
+	}
+	kafkaClient, err := kafkaFactory(c)
 	if err != nil {
 		return nil, err
 	}

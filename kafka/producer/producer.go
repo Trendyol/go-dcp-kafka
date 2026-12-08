@@ -60,17 +60,24 @@ func NewProducer(kafkaClient gKafka.Client,
 		commitTickerDuration = *cfg.Kafka.BatchCommitTickerDuration
 	}
 
+	batch := newBatch(
+		cfg.Kafka.ProducerBatchTickerDuration,
+		commitTickerDuration,
+		writer,
+		cfg.Kafka.ProducerBatchSize,
+		batchBytes,
+		cfg.Kafka.ConcurrentRequest,
+		dcpCheckpointCommit,
+		sinkResponseHandler,
+	)
+	if batch.concurrentRequest > 1 {
+		batch.writerFactory = func() *kafka.Writer {
+			return kafkaClient.Producer(completionHandler)
+		}
+	}
+
 	return Producer{
-		ProducerBatch: newBatch(
-			cfg.Kafka.ProducerBatchTickerDuration,
-			commitTickerDuration,
-			writer,
-			cfg.Kafka.ProducerBatchSize,
-			batchBytes,
-			cfg.Kafka.ConcurrentRequest,
-			dcpCheckpointCommit,
-			sinkResponseHandler,
-		),
+		ProducerBatch: batch,
 	}, nil
 }
 
@@ -132,6 +139,22 @@ func (p *Producer) SnapshotMetrics() MetricSnapshot {
 		return MetricSnapshot{}
 	}
 	return p.ProducerBatch.SnapshotMetrics()
+}
+
+// RecordDCPEvents adds DCP event kind and mapper-skipped counts to producer metrics.
+func (p *Producer) RecordDCPEvents(mutations, deletions, expirations, skipped uint64) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.RecordDCPEvents(mutations, deletions, expirations, skipped)
+}
+
+// RecordMapperDuration observes micro-batch mapping execution time.
+func (p *Producer) RecordMapperDuration(d time.Duration) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.RecordMapperDuration(d)
 }
 
 func (p *Producer) Drain() {

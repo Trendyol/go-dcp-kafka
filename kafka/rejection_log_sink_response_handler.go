@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
@@ -35,6 +36,18 @@ type RejectionLogSinkResponseHandler struct {
 	writerOverride rejectionWriter
 	Topic          string
 	Config         config.Kafka
+	successTotal   atomic.Uint64
+	errorTotal     atomic.Uint64
+	truncatedTotal atomic.Uint64
+}
+
+// SnapshotRejectionMetrics returns cumulative dead-letter publish outcomes and
+// truncation counts without resetting counters.
+func (r *RejectionLogSinkResponseHandler) SnapshotRejectionMetrics() (success, errCount, truncated uint64) {
+	if r == nil {
+		return 0, 0, 0
+	}
+	return r.successTotal.Load(), r.errorTotal.Load(), r.truncatedTotal.Load()
 }
 
 func (r *RejectionLogSinkResponseHandler) OnInit(ctx *SinkResponseHandlerInitContext) {
@@ -86,8 +99,12 @@ func (r *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerContex
 		return
 	}
 
-	rejectionLog := r.buildRejectionLog(ctx)
-	if err := r.publishToKafka(ctx, rejectionLog); err != nil {
+	rejectionLog, truncated := r.buildRejectionLog(ctx)
+	if truncated {
+		r.truncatedTotal.Add(1)
+	}
+	if err := r.publishToKafka(ctx, rejectionLog, truncated); err != nil {
+		r.errorTotal.Add(1)
 		safeErr := config.SanitizeURLCredentialsInText(err.Error())
 		logger.Log.Error("failed to publish rejection log", "error", safeErr)
 		if errors.Is(err, context.Canceled) {
@@ -95,12 +112,18 @@ func (r *RejectionLogSinkResponseHandler) OnError(ctx *SinkResponseHandlerContex
 		}
 		panic(errors.New(safeErr))
 	}
+	r.successTotal.Add(1)
 }
 
-func (r *RejectionLogSinkResponseHandler) buildRejectionLog(ctx *SinkResponseHandlerContext) RejectionLog {
+func (r *RejectionLogSinkResponseHandler) buildRejectionLog(ctx *SinkResponseHandlerContext) (RejectionLog, bool) {
 	errMsg := ""
+	truncated := false
 	if ctx.Err != nil {
-		errMsg = truncateString(config.SanitizeURLCredentialsInText(ctx.Err.Error()), maxRejectionLogErrorBytes)
+		sanitized := config.SanitizeURLCredentialsInText(ctx.Err.Error())
+		errMsg = truncateString(sanitized, maxRejectionLogErrorBytes)
+		if len(sanitized) > maxRejectionLogErrorBytes {
+			truncated = true
+		}
 	}
 
 	rejectionLog := RejectionLog{
@@ -110,10 +133,14 @@ func (r *RejectionLogSinkResponseHandler) buildRejectionLog(ctx *SinkResponseHan
 	}
 
 	if r.Config.RejectionLog.IncludeValue {
-		rejectionLog.Value = truncateString(string(ctx.Message.Value), maxRejectionLogValueBytes)
+		rawVal := string(ctx.Message.Value)
+		rejectionLog.Value = truncateString(rawVal, maxRejectionLogValueBytes)
+		if len(rawVal) > maxRejectionLogValueBytes {
+			truncated = true
+		}
 	}
 
-	return rejectionLog
+	return rejectionLog, truncated
 }
 
 func (r *RejectionLogSinkResponseHandler) writeTimeout() time.Duration {
@@ -124,12 +151,17 @@ func (r *RejectionLogSinkResponseHandler) writeTimeout() time.Duration {
 }
 
 func marshalBoundedRejectionLog(rejectionLog RejectionLog) ([]byte, error) {
+	b, _, err := marshalBoundedRejectionLogTracked(rejectionLog)
+	return b, err
+}
+
+func marshalBoundedRejectionLogTracked(rejectionLog RejectionLog) ([]byte, bool, error) {
 	logBytes, err := jsoniter.Marshal(rejectionLog)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal rejection log: %w", err)
+		return nil, false, fmt.Errorf("failed to marshal rejection log: %w", err)
 	}
 	if len(logBytes) <= maxRejectionLogPayloadBytes || rejectionLog.Value == "" {
-		return logBytes, nil
+		return logBytes, false, nil
 	}
 	// JSON escaping (e.g., control chars -> \u00XX) can expand Value past Kafka's
 	// message size limit; shrink Value monotonically until payload fits the ceiling.
@@ -138,20 +170,28 @@ func marshalBoundedRejectionLog(rejectionLog RejectionLog) ([]byte, error) {
 		rejectionLog.Value = truncateString(rejectionLog.Value, limit)
 		logBytes, err = jsoniter.Marshal(rejectionLog)
 		if err != nil {
-			return nil, fmt.Errorf("failed to marshal rejection log: %w", err)
+			return nil, true, fmt.Errorf("failed to marshal rejection log: %w", err)
 		}
 		if limit == 0 {
 			break
 		}
 		limit /= 2
 	}
-	return logBytes, nil
+	return logBytes, true, nil
 }
 
-func (r *RejectionLogSinkResponseHandler) publishToKafka(ctx *SinkResponseHandlerContext, rejectionLog RejectionLog) error {
-	logBytes, err := marshalBoundedRejectionLog(rejectionLog)
+func (r *RejectionLogSinkResponseHandler) publishToKafka(
+	ctx *SinkResponseHandlerContext,
+	rejectionLog RejectionLog,
+	alreadyTruncated bool,
+) error {
+	origValueLen := len(rejectionLog.Value)
+	logBytes, shrunk, err := marshalBoundedRejectionLogTracked(rejectionLog)
 	if err != nil {
 		return err
+	}
+	if shrunk && !alreadyTruncated && origValueLen > 0 {
+		r.truncatedTotal.Add(1)
 	}
 
 	kafkaMessage := kafka.Message{
