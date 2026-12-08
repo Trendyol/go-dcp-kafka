@@ -6,6 +6,8 @@ Go implementation of the [Kafka Connect Couchbase](https://github.com/couchbase/
 
 **Go Dcp Kafka** streams documents from Couchbase Database Change Protocol (DCP) via `go-dcp`'s typed micro-batched `BatchConsumer` pipeline and publishes Kafka events in near real-time with at-least-once delivery guarantees.
 
+See the [Java Kafka Connect migration guide](docs/migration-from-kafka-connect-couchbase.md) when migrating from the official Java `kafka-connect-couchbase` connector without a full refeed.
+
 ## Features
 
 * **Less resource usage** and **higher throughput** (see [Benchmarks](#benchmarks)).
@@ -188,7 +190,7 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 |---------------------|-------------------|-------------|
 | `metadata.type`     | string            | Metadata backend: `kafka`, `connect`, `file`, or `couchbase`. |
 | `metadata.readOnly` | bool              | Read-only mode (loads checkpoints without writing updates). |
-| `metadata.config`   | map[string]string | For `kafka`: `topic` (required), `partition` (default `25`), `replicationFactor` (default `3`; `min.insync.replicas` automatically clamps to `min(2, replicationFactor)`). Checks whether the topic already exists and is compacted before creating (skipping creation when `metadata.readOnly: true`). For `connect`: optional `topic` (default `connect-offsets`; verified compacted at startup). `kafka` isolates checkpoints by `groupName` only (use distinct `groupName` values across buckets sharing one topic), whereas `connect` isolates by `(groupName, bucketName)`. Both backends pin deterministic key-affine balancers (`Hash` for `kafka`, `Murmur2Balancer` for `connect`), require `acks=all`, forbid auto topic creation, and support `SupportsDirtyOnlySave`, context timeouts, and tombstone `Clear`. |
+| `metadata.config`   | map[string]string | For `kafka`: `topic` (required), `partition` (default `25`), `replicationFactor` (default `3`; `min.insync.replicas` automatically clamps to `min(2, replicationFactor)`). Checks whether the topic already exists and is compacted before creating (skipping creation when `metadata.readOnly: true`). For `connect`: optional `topic` (default `connect-offsets`; verified compacted at startup, wire-compatible with Java `kafka-connect-couchbase` — see [migration guide](docs/migration-from-kafka-connect-couchbase.md)). `kafka` isolates checkpoints by `groupName` only (use distinct `groupName` values across buckets sharing one topic), whereas `connect` isolates by `(groupName, bucketName)`. Both backends pin deterministic key-affine balancers (`Hash` for `kafka`, `Murmur2Balancer` for `connect`), require `acks=all`, forbid auto topic creation, and support `SupportsDirtyOnlySave`, context timeouts, and tombstone `Clear`. |
 
 ## Exposed Metrics
 
