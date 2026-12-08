@@ -26,6 +26,7 @@ import (
 
 type testEnv struct {
 	kafkaBrokers []string
+	connectURL   string
 	cbHost       string
 	cbUser       string
 	cbPass       string
@@ -47,6 +48,7 @@ func loadTestEnv() testEnv {
 	}
 	return testEnv{
 		kafkaBrokers: brokers,
+		connectURL:   strings.TrimRight(envOr("KAFKA_CONNECT_URL", "http://localhost:8083"), "/"),
 		cbHost:       envOr("CB_HOST", "localhost:8091"),
 		cbUser:       envOr("CB_USERNAME", "user"),
 		cbPass:       envOr("CB_PASSWORD", "password"),
@@ -261,7 +263,8 @@ func newCBAgent(t *testing.T, env testEnv, bucket string) *cbAgent {
 			},
 		},
 		IoConfig: gocbcore.IoConfig{
-			UseCollections: true,
+			UseCollections:    true,
+			UseMutationTokens: true,
 		},
 	})
 	if err != nil {
@@ -283,9 +286,13 @@ func newCBAgent(t *testing.T, env testEnv, bucket string) *cbAgent {
 	return &cbAgent{agent: agent}
 }
 
-func (c *cbAgent) upsert(t *testing.T, scope, col, key string, value []byte, expiry uint32) {
+func (c *cbAgent) upsertWithToken(t *testing.T, scope, col, key string, value []byte, expiry uint32) gocbcore.MutationToken {
 	t.Helper()
-	errCh := make(chan error, 1)
+	type setRes struct {
+		token gocbcore.MutationToken
+		err   error
+	}
+	resCh := make(chan setRes, 1)
 	if _, err := c.agent.Set(gocbcore.SetOptions{
 		Key:            []byte(key),
 		Value:          value,
@@ -293,12 +300,25 @@ func (c *cbAgent) upsert(t *testing.T, scope, col, key string, value []byte, exp
 		ScopeName:      scope,
 		CollectionName: col,
 		Deadline:       time.Now().Add(10 * time.Second),
-	}, func(_ *gocbcore.StoreResult, e error) { errCh <- e }); err != nil {
+	}, func(r *gocbcore.StoreResult, e error) {
+		var tok gocbcore.MutationToken
+		if r != nil {
+			tok = r.MutationToken
+		}
+		resCh <- setRes{token: tok, err: e}
+	}); err != nil {
 		t.Fatalf("Set(%s): %v", key, err)
 	}
-	if err := <-errCh; err != nil {
-		t.Fatalf("Set(%s) cb: %v", key, err)
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("Set(%s) cb: %v", key, res.err)
 	}
+	return res.token
+}
+
+func (c *cbAgent) upsert(t *testing.T, scope, col, key string, value []byte, expiry uint32) {
+	t.Helper()
+	_ = c.upsertWithToken(t, scope, col, key, value, expiry)
 }
 
 func (c *cbAgent) remove(t *testing.T, scope, col, key string) {

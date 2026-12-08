@@ -76,6 +76,7 @@ jobs:
     env:
       KAFKA_IMAGE: ${{ matrix.kafka_image }}
       KAFKA_BROKERS: localhost:9092
+      KAFKA_CONNECT_URL: http://localhost:8083
       CB_HOST: localhost:8091
       CB_USERNAME: user
       CB_PASSWORD: password

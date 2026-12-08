@@ -36,3 +36,21 @@ services:
       interval: 2s
       timeout: 5s
       retries: 60
+
+  kafka-connect:
+    build:
+      context: "test/connect"
+      args:
+        KAFKA_IMAGE: "${KAFKA_IMAGE:-apache/kafka:3.9.2@sha256:05b4616e0702ef2729327705d54ad6b50ea70b271c4b730fabd2320789fb7b02}"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8083:8083"
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms128m -Xmx512m"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8083 && printf 'GET /connectors HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && read -r line <&3 && [[ \"$$line\" == *\"200\"* ]]"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
