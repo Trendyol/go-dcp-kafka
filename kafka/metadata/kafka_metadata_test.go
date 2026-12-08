@@ -24,6 +24,8 @@ type fakeMetadataClient struct {
 	endOffsetsErr error
 	createErr     error
 	compactedErr  error
+	compactedErrs []error
+	compactedIdx  int
 	createdPart   int
 	createdRF     int
 	createdTopic  string
@@ -45,6 +47,11 @@ func (f *fakeMetadataClient) CreateCompactedTopic(topic string, partition int, r
 }
 
 func (f *fakeMetadataClient) CheckTopicIsCompacted(_ string) error {
+	if f.compactedIdx < len(f.compactedErrs) {
+		err := f.compactedErrs[f.compactedIdx]
+		f.compactedIdx++
+		return err
+	}
 	return f.compactedErr
 }
 
@@ -154,30 +161,61 @@ func TestNewKafkaMetadataValidation(t *testing.T) {
 		NewKafkaMetadata(cl, map[string]string{}, "g")
 	}()
 
-	// TopicAlreadyExists is tolerated; default partition=25 and rf=3.
-	cl.createErr = kafka.TopicAlreadyExists
+	// Existing compacted topic skips CreateCompactedTopic altogether.
+	cl.createdTopic = ""
+	cl.createErr = errors.New("must not be called when topic already exists")
 	md, err := NewKafkaMetadataWithError(cl, map[string]string{"topic": "cp"}, "my-group")
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("unexpected error for existing compacted topic: %v", err)
 	}
-	if cl.createdPart != 25 || cl.createdRF != 3 {
-		t.Fatalf("expected default 25/3, got %d/%d", cl.createdPart, cl.createdRF)
+	if cl.createdTopic != "" {
+		t.Fatalf("expected CreateCompactedTopic to be skipped, got %q", cl.createdTopic)
 	}
 	if err := md.(io.Closer).Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Non-TopicAlreadyExists error fails.
+	// Missing topic + readOnly=true returns UnknownTopicOrPartition without creating.
+	cl.compactedErr = kafka.UnknownTopicOrPartition
+	if _, err := NewKafkaMetadataWithOptions(cl, map[string]string{"topic": "cp"}, "my-group", true); !errors.Is(err, kafka.UnknownTopicOrPartition) {
+		t.Fatalf("expected UnknownTopicOrPartition in readOnly mode, got %v", err)
+	}
+	if cl.createdTopic != "" {
+		t.Fatalf("expected no CreateCompactedTopic in readOnly mode, got %q", cl.createdTopic)
+	}
+
+	// TopicAlreadyExists race after UnknownTopicOrPartition is tolerated; default partition=25 and rf=3.
+	clRace := &fakeMetadataClient{
+		compactedErrs: []error{kafka.UnknownTopicOrPartition, nil},
+		createErr:     kafka.TopicAlreadyExists,
+	}
+	md, err = NewKafkaMetadataWithError(clRace, map[string]string{"topic": "cp"}, "my-group")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if clRace.createdPart != 25 || clRace.createdRF != 3 {
+		t.Fatalf("expected default 25/3, got %d/%d", clRace.createdPart, clRace.createdRF)
+	}
+	if err := md.(io.Closer).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-TopicAlreadyExists error fails when topic is missing.
+	cl.compactedErr = kafka.UnknownTopicOrPartition
 	cl.createErr = errors.New("broker down")
 	if _, err := NewKafkaMetadataWithError(cl, map[string]string{"topic": "cp"}, "my-group"); err == nil {
 		t.Fatal("expected create error")
 	}
 
-	// Non-compacted topic fails.
+	// Non-compacted topic fails without attempting CreateCompactedTopic.
+	cl.createdTopic = ""
 	cl.createErr = nil
 	cl.compactedErr = errors.New("not compacted")
 	if _, err := NewKafkaMetadataWithError(cl, map[string]string{"topic": "cp"}, "my-group"); err == nil {
 		t.Fatal("expected compacted check error")
+	}
+	if cl.createdTopic != "" {
+		t.Fatalf("expected no CreateCompactedTopic on non-compacted error, got %q", cl.createdTopic)
 	}
 }
 
@@ -359,13 +397,22 @@ func TestKafkaMetadataLoadErrors(t *testing.T) {
 }
 
 func TestKafkaMetadataRequestedVBucketsOnlyCorruptedAndCrossPartition(t *testing.T) {
-	// Key-affine writer overrides RoundRobin / LeastBytes to Hash.
+	// Key-affine writer pins balancer, RequireAll, and disables auto topic creation.
 	rrClient := &roundRobinClient{}
-	w := newKeyAffineWriter(rrClient).(*kafka.Writer)
+	w := newKeyAffineWriter(rrClient, &kafka.Hash{}).(*kafka.Writer)
 	if _, ok := w.Balancer.(*kafka.Hash); !ok {
 		t.Fatalf("expected RoundRobin overridden to *kafka.Hash, got %T", w.Balancer)
 	}
+	if w.AllowAutoTopicCreation || w.RequiredAcks != kafka.RequireAll {
+		t.Fatalf("expected AllowAutoTopicCreation=false and RequireAll, got auto=%v acks=%v", w.AllowAutoTopicCreation, w.RequiredAcks)
+	}
 	_ = w.Close()
+
+	wMurmur := newKeyAffineWriter(rrClient, kafka.Murmur2Balancer{}).(*kafka.Writer)
+	if _, ok := wMurmur.Balancer.(kafka.Murmur2Balancer); !ok {
+		t.Fatalf("expected kafka.Murmur2Balancer, got %T", wMurmur.Balancer)
+	}
+	_ = wMurmur.Close()
 
 	// Empty vbIDs short-circuits without calling Kafka.
 	kmEmpty := &kafkaMetadata{topic: "cp", groupName: "g"}

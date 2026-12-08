@@ -160,14 +160,14 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 | `kafka.batchCommitTickerDuration`   | *time.Duration    | no       | `5s`        | Interval for decoupled manual checkpoint commits. Set to `0s` to commit synchronously after every batch flush. Rebalances and shutdown always drain and commit synchronously. |
 | `kafka.concurrentRequest`           | int               | no       | `4`         | Maximum concurrent in-flight Kafka `WriteMessages` batches (`1..1024`). Values `> 1` enable pipelining with strict per-`(topic, key)` ordering and FIFO offset acknowledgment. Set `1` for strictly synchronous sequential flushes. |
 | `kafka.producerMaxAttempts`         | int               | no       | `math.MaxInt` | Maximum delivery attempts per produce call (`segmentio/kafka-go`). |
-| `kafka.readTimeout`                 | time.Duration     | no       | `30s`       | Timeout for Kafka read and admin operations. |
+| `kafka.readTimeout`                 | time.Duration     | no       | `30s`       | Timeout for Kafka read operations. Admin RPCs (`Metadata`, `ListOffsets`, `DescribeConfigs`, `CreateTopics`) use `max(readTimeout, writeTimeout)`. |
 | `kafka.writeTimeout`                | time.Duration     | no       | `30s`       | Timeout for Kafka write operations. |
 | `kafka.compression`                 | int8              | no       | `0`         | Compression codec: `0`=None, `1`=Gzip, `2`=Snappy, `3`=Lz4, `4`=Zstd. |
 | `kafka.balancer`                    | string            | no       | `Hash`      | Partition balancer: `Hash`, `LeastBytes`, `RoundRobin`, `ReferenceHash`, `CRC32Balancer`, `Murmur2Balancer`. |
 | `kafka.requiredAcks`                | int               | no       | `1`         | Broker ack requirement: `1`=leader (`0`/unset defaults to `1`), `-1`=all ISR. |
-| `kafka.secureConnection`            | bool              | no       | `false`     | Enable TLS (minimum TLS 1.2) and optional SASL/SCRAM authentication. |
-| `kafka.rootCAPath`                  | string            | no       |             | Path to root CA PEM file (supports `$VAR`/`${VAR}` expansion via `os.ExpandEnv` and strict PEM validation; requires `secureConnection: true`). |
-| `kafka.interCAPath`                 | string            | no       |             | Path to intermediate CA PEM file (strictly validated). |
+| `kafka.secureConnection`            | bool              | no       | `false`     | Enable TLS (minimum TLS 1.2) and optional SASL/SCRAM authentication. Requires an explicit CA (`rootCA`/`rootCAPath`/`interCA`/`interCAPath`) unless `tls.skipVerify: true` (OS system root CAs are not loaded). |
+| `kafka.rootCAPath`                  | string            | no       |             | Path to root CA PEM file (supports strict `$VAR`/`${VAR}` expansion — errors on unset variables — and strict PEM validation; requires `secureConnection: true`). |
+| `kafka.interCAPath`                 | string            | no       |             | Path to intermediate CA PEM file (supports strict `$VAR`/`${VAR}` expansion — errors on unset variables — and strict PEM validation). |
 | `kafka.rootCA`                      | string            | no       |             | Inline root CA PEM content (redacted in logs/JSON). |
 | `kafka.interCA`                     | string            | no       |             | Inline intermediate CA PEM content (redacted in logs/JSON). |
 | `kafka.scramUsername`               | string            | no       |             | SCRAM username (omit both username and password for TLS-only / mTLS). |
@@ -175,12 +175,12 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 | `kafka.scramAlgorithm`              | string            | no       | `SHA512`    | SCRAM hash algorithm: `SHA512` (`SHA-512`) or `SHA256` (`SHA-256`). |
 | `kafka.tls.skipVerify`              | bool              | no       | `false`     | Disable TLS server certificate verification (logs warning; requires `secureConnection: true`). mTLS `Cert`/`Key` byte slices may also be set in Go via `config.TLS`. |
 | `kafka.metadataTTL`                 | time.Duration     | no       | `60s`       | TTL for broker metadata cached by `segmentio/kafka-go`. |
-| `kafka.metadataTopics`              | []string          | no       |             | Restrict cached metadata to the listed topics to reduce memory on large clusters. |
+| `kafka.metadataTopics`              | []string          | no       |             | Restrict cached metadata to the listed topics to reduce memory on large clusters. When set, mapped `collectionTopicMapping` targets, `rejectionLog.topic`, and the configured `kafka`/`connect` metadata topic are automatically merged in. |
 | `kafka.clientID`                    | string            | no       |             | Client identifier sent to Kafka brokers. |
 | `kafka.allowAutoTopicCreation`      | bool              | no       | `false`     | Skip startup topic existence check and allow broker auto topic creation. |
 | `kafka.passEventTimeToKafkaTime`    | bool              | no       | `false`     | Populate `kafka.Message.Time` from `KafkaMessage.EventTime` (if set) or the Couchbase DCP event time. |
 | `kafka.rejectionLog.topic`          | string            | no       |             | Dead-letter topic used by `kafka.NewRejectionLogSinkResponseHandler()`. |
-| `kafka.rejectionLog.includeValue`   | bool              | no       | `false`     | Include message value (UTF-8-safe truncated to 512 KiB, with a 900 KiB marshaled JSON ceiling below Kafka's 1,048,588-byte default `message.max.bytes`). Errors are sanitized for embedded URL credentials and truncated to 64 KiB. |
+| `kafka.rejectionLog.includeValue`   | bool              | no       | `false`     | Include message value (UTF-8-safe truncated to 512 KiB, with a 900 KiB JSON ceiling and 960 KiB total RecordBatch v2 envelope budget covering key, headers, error, and value below Kafka's 1,048,588-byte default `message.max.bytes`). Errors are sanitized for embedded URL credentials and truncated to 64 KiB. |
 
 ### Kafka & Connect Metadata Configuration
 
@@ -188,7 +188,7 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 |---------------------|-------------------|-------------|
 | `metadata.type`     | string            | Metadata backend: `kafka`, `connect`, `file`, or `couchbase`. |
 | `metadata.readOnly` | bool              | Read-only mode (loads checkpoints without writing updates). |
-| `metadata.config`   | map[string]string | For `kafka`: `topic` (required), `partition` (default `25`), `replicationFactor` (default `3`; `min.insync.replicas` automatically clamps to `min(2, replicationFactor)`). For `connect`: optional `topic` (default `connect-offsets`). Both backends support `SupportsDirtyOnlySave`, context timeouts, per-group/bucket isolation, and tombstone `Clear`. |
+| `metadata.config`   | map[string]string | For `kafka`: `topic` (required), `partition` (default `25`), `replicationFactor` (default `3`; `min.insync.replicas` automatically clamps to `min(2, replicationFactor)`). Checks whether the topic already exists and is compacted before creating (skipping creation when `metadata.readOnly: true`). For `connect`: optional `topic` (default `connect-offsets`; verified compacted at startup). `kafka` isolates checkpoints by `groupName` only (use distinct `groupName` values across buckets sharing one topic), whereas `connect` isolates by `(groupName, bucketName)`. Both backends pin deterministic key-affine balancers (`Hash` for `kafka`, `Murmur2Balancer` for `connect`), require `acks=all`, forbid auto topic creation, and support `SupportsDirtyOnlySave`, context timeouts, and tombstone `Clear`. |
 
 ## Exposed Metrics
 
@@ -215,7 +215,8 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration).
 | `cbgo_kafka_connector_pipeline_slot_wait_total`         | Counter   | —                 | Total times the concurrent pipeline waited for a free in-flight produce slot. |
 | `cbgo_kafka_connector_pipeline_key_conflict_wait_total` | Counter   | —                 | Total times the concurrent pipeline waited on an in-flight `(topic, key)` ordering conflict. |
 | `cbgo_kafka_connector_checkpoint_commit_total`          | Counter   | —                 | Total non-idle manual DCP checkpoint commits executed. |
-| `cbgo_kafka_connector_rejection_log_total`              | Counter   | `result`          | Total dead-letter records handled by `RejectionLogSinkResponseHandler` (`success`, `error`, `truncated`). |
+| `cbgo_kafka_connector_rejection_log_total`              | Counter   | `result`          | Total dead-letter records handled by `RejectionLogSinkResponseHandler` (`success`, `error`). |
+| `cbgo_kafka_connector_rejection_log_truncated_total`    | Counter   | —                 | Total dead-letter records whose payload, key, error, or headers were truncated to fit within the broker size budget. |
 | `cbgo_kafka_connector_message_total`                    | Counter   | `result`, `topic` | Total Kafka messages processed (`success`, `error`, capped at 1000 unique topics with `__other__` overflow). |
 | `cbgo_kafka_connector_message_bytes_total`              | Counter   | `result`, `topic` | Total estimated RecordBatch v2 record bytes processed (`success`, `error`, capped at 1000 unique topics with `__other__` overflow). |
 

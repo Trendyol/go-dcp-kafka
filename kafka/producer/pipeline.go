@@ -46,21 +46,30 @@ func (s *batchSlot) add(msg kafka.Message, msgBytes int64, eventTime time.Time) 
 	}
 }
 
-func (s *batchSlot) reset(sizeLimit int, detach bool) {
+func (s *batchSlot) resetMessages(sizeLimit int) {
 	maxCap := maxRetainedSliceCap(sizeLimit)
-	if detach || cap(s.messages) > maxCap {
+	if cap(s.messages) > maxCap {
 		s.messages = make([]kafka.Message, 0, max(sizeLimit, 0))
 	} else {
 		clear(s.messages)
 		s.messages = s.messages[:0]
 	}
+	s.latestEventTime = time.Time{}
+	s.byteSize = 0
+}
+
+func (s *batchSlot) resetKeys(sizeLimit int) {
+	maxCap := maxRetainedSliceCap(sizeLimit)
 	if len(s.batchKeys) > maxCap {
 		s.batchKeys = make(map[string]struct{}, max(sizeLimit, 0))
 	} else {
 		clear(s.batchKeys)
 	}
-	s.latestEventTime = time.Time{}
-	s.byteSize = 0
+}
+
+func (s *batchSlot) reset(sizeLimit int) {
+	s.resetMessages(sizeLimit)
+	s.resetKeys(sizeLimit)
 }
 
 type pendingAckEntry struct {
@@ -82,6 +91,7 @@ type producerPipeline struct {
 	fatalErr             any
 	pendingHead          int
 	peakActiveKeys       int
+	maxRetainedKeys      int
 	maxInFlight          int
 	inFlight             int
 	inMapping            int
@@ -92,11 +102,13 @@ type producerPipeline struct {
 	canceled             bool
 }
 
-func newProducerPipeline(maxInFlight int) *producerPipeline {
+func newProducerPipeline(maxInFlight, batchLimit int) *producerPipeline {
+	retained := max(defaultMaxRetainedKeys, maxInFlight*max(batchLimit, 0))
 	p := &producerPipeline{
-		activeKeys:  make(map[string]int),
-		freeSlots:   make([]*batchSlot, 0, maxInFlight+1),
-		maxInFlight: maxInFlight,
+		activeKeys:      make(map[string]int),
+		freeSlots:       make([]*batchSlot, 0, maxInFlight+1),
+		maxRetainedKeys: retained,
+		maxInFlight:     maxInFlight,
 	}
 	p.cond = sync.NewCond(&p.mu)
 	return p
@@ -200,7 +212,7 @@ func (p *producerPipeline) recycleSlot(slot *batchSlot, sizeLimit int) {
 	if slot == nil {
 		return
 	}
-	slot.reset(sizeLimit, false)
+	slot.reset(sizeLimit)
 	p.mu.Lock()
 	if len(p.freeSlots) <= p.maxInFlight {
 		p.freeSlots = append(p.freeSlots, slot)
@@ -208,31 +220,39 @@ func (p *producerPipeline) recycleSlot(slot *batchSlot, sizeLimit int) {
 	p.mu.Unlock()
 }
 
+func (p *producerPipeline) abortSubmitLocked(b *Batch, slot *batchSlot, releaseMapping bool) {
+	slot.reset(b.batchLimit)
+	if len(p.freeSlots) <= p.maxInFlight {
+		p.freeSlots = append(p.freeSlots, slot)
+	}
+	if releaseMapping {
+		p.inMapping--
+		p.cond.Broadcast()
+	}
+}
+
 func (p *producerPipeline) submit(b *Batch, slot *batchSlot, ackFn, commitFn func(), releaseMapping bool) bool {
 	p.mu.Lock()
+	waitedSlot := false
+	waitedKey := false
 	for p.fatalErr == nil && !p.canceled && !b.isClosed() {
 		slotBusy := p.inFlight >= p.maxInFlight
 		keyBusy := p.hasKeyConflictLocked(slot.batchKeys)
 		if !slotBusy && !keyBusy {
 			break
 		}
-		if slotBusy {
+		if slotBusy && !waitedSlot {
+			waitedSlot = true
 			p.slotWaitTotal.Add(1)
 		}
-		if keyBusy {
+		if keyBusy && !waitedKey {
+			waitedKey = true
 			p.keyConflictWaitTotal.Add(1)
 		}
 		p.cond.Wait()
 	}
 	if p.fatalErr != nil {
-		slot.reset(b.batchLimit, false)
-		if len(p.freeSlots) <= p.maxInFlight {
-			p.freeSlots = append(p.freeSlots, slot)
-		}
-		if releaseMapping {
-			p.inMapping--
-			p.cond.Broadcast()
-		}
+		p.abortSubmitLocked(b, slot, releaseMapping)
 		if b.isStopping() || b.isClosed() {
 			p.mu.Unlock()
 			return false
@@ -242,14 +262,7 @@ func (p *producerPipeline) submit(b *Batch, slot *batchSlot, ackFn, commitFn fun
 		panic(err)
 	}
 	if p.canceled || b.isClosed() {
-		slot.reset(b.batchLimit, false)
-		if len(p.freeSlots) <= p.maxInFlight {
-			p.freeSlots = append(p.freeSlots, slot)
-		}
-		if releaseMapping {
-			p.inMapping--
-			p.cond.Broadcast()
-		}
+		p.abortSubmitLocked(b, slot, releaseMapping)
 		p.mu.Unlock()
 		return false
 	}
@@ -312,6 +325,9 @@ func (p *producerPipeline) submitSkipped(b *Batch, ackFn, commitFn func(), relea
 
 func (p *producerPipeline) runSlot(b *Batch, slot *batchSlot, entry *pendingAckEntry) {
 	slotPanic, canceled := b.executeMessagesSafe(slot.messages, slot.byteSize, slot.latestEventTime)
+	// Neither kafka-go nor convertKafkaMessage retains slot.messages, so clear it
+	// without reallocation and outside p.mu to keep critical sections small.
+	slot.resetMessages(b.batchLimit)
 
 	p.mu.Lock()
 	for k := range slot.batchKeys {
@@ -322,11 +338,11 @@ func (p *producerPipeline) runSlot(b *Batch, slot *batchSlot, entry *pendingAckE
 		}
 	}
 	p.inFlight--
-	if p.inFlight == 0 && p.peakActiveKeys > defaultMaxRetainedKeys {
+	if p.inFlight == 0 && p.peakActiveKeys > p.maxRetainedKeys {
 		p.activeKeys = make(map[string]int)
 		p.peakActiveKeys = 0
 	}
-	slot.reset(b.batchLimit, b.sinkResponseHandler != nil)
+	slot.resetKeys(b.batchLimit)
 	if len(p.freeSlots) <= p.maxInFlight {
 		p.freeSlots = append(p.freeSlots, slot)
 	}

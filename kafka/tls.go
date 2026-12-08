@@ -116,7 +116,10 @@ func buildCACertPool(rootCAPath, interCAPath, rootCA, interCA string) (*x509.Cer
 		var data []byte
 		switch {
 		case src.path != "":
-			expandedPath := os.ExpandEnv(src.path)
+			expandedPath, expErr := expandEnvStrict(src.path)
+			if expErr != nil {
+				return nil, 0, fmt.Errorf("read %s: %w", src.label, expErr)
+			}
 			if !utf8.ValidString(expandedPath) || config.HasControlChar(expandedPath) {
 				return nil, 0, fmt.Errorf("read %s: expanded path contains invalid characters", src.label)
 			}
@@ -176,6 +179,23 @@ func hasMalformedPEMMarker(trimmed []byte) bool {
 		i = j
 	}
 	return false
+}
+
+func expandEnvStrict(raw string) (string, error) {
+	var missing string
+	expanded := os.Expand(raw, func(name string) string {
+		if val, ok := os.LookupEnv(name); ok {
+			return val
+		}
+		if missing == "" {
+			missing = name
+		}
+		return ""
+	})
+	if missing != "" {
+		return "", fmt.Errorf("environment variable %q is not set", missing)
+	}
+	return expanded, nil
 }
 
 func hasMalformedPEMPrefix(prefix []byte) bool {

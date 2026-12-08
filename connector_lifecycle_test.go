@@ -874,4 +874,65 @@ func TestConfigureMetadataAdditionalBranches(t *testing.T) {
 	if _, err := configureMetadata(nil, MetadataTypeConnect, map[string]string{"topic": "ct"}, fd.cfg, fd, connectorOptions{}); err == nil {
 		t.Fatal("expected connect metadata error for nil client")
 	}
+
+	// SetMetadata and SetMetadataFunc mutually override one another.
+	b := NewConnectorBuilder(&config.Connector{}).
+		SetMetadata(&stubMetadata{}).
+		SetMetadataFunc(func(dcpCouchbase.Client) dcpMetadata.Metadata { return &stubMetadata{} })
+	if b.md != nil || b.mdFunc == nil {
+		t.Fatal("expected SetMetadataFunc to clear md")
+	}
+	b.SetMetadata(&stubMetadata{})
+	if b.md == nil || b.mdFunc != nil {
+		t.Fatal("expected SetMetadata to clear mdFunc")
+	}
+
+	// handleBatch skips batchMapper once producer is closed.
+	cfg := &config.Connector{
+		Dcp:   dcpConfig.Dcp{Dcp: dcpConfig.ExternalDcp{Mode: dcpConfig.DcpModeFinite}},
+		Kafka: config.Kafka{Brokers: []string{"127.0.0.1:1"}, CollectionTopicMapping: map[string]string{"_default": "t"}},
+	}
+	cfg.ApplyDefaults()
+	p, err := producer.NewProducer(&fakeKafkaClient{}, cfg, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Cancel()
+	mapperCalled := false
+	conn := &connector{
+		dcp:         &fakeDcp{readyCh: make(chan struct{})},
+		config:      cfg,
+		producer:    p,
+		batchMapper: func(*models.Batch) [][]message.KafkaMessage { mapperCalled = true; return nil },
+	}
+	if err := conn.handleBatch(&models.Batch{
+		Items: []models.BatchItem{{Kind: models.BatchEventMutation, CollectionName: "_default"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if mapperCalled {
+		t.Fatal("expected handleBatch to skip batchMapper when producer is closed")
+	}
+	_ = p.Close()
+
+	// Finite mode Start() panics if shutdown drain timer fired without explicit Close().
+	pFinite, err := producer.NewProducer(&fakeKafkaClient{}, cfg, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connFinite := &connector{
+		dcp:                  &fakeDcp{readyCh: make(chan struct{}), startFn: func() {}},
+		config:               cfg,
+		producer:             pFinite,
+		shutdownDrainTimeout: 10 * time.Millisecond,
+	}
+	connFinite.drainTimedOut.Store(true)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected finite mode Start() to panic when shutdown drain timed out")
+			}
+		}()
+		connFinite.Start()
+	}()
 }

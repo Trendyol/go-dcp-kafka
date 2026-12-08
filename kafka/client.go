@@ -4,22 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/protocol"
 )
 
 const (
-	cleanupPolicyConfigName = "cleanup.policy"
-	defaultAdminTimeout     = 30 * time.Second
-	defaultDialTimeout      = 10 * time.Second
-	defaultConsumerMaxWait  = time.Second
+	cleanupPolicyConfigName     = "cleanup.policy"
+	defaultConnectOffsetsTopic  = "connect-offsets"
+	defaultAdminTimeout         = 30 * time.Second
+	defaultDialTimeout          = 10 * time.Second
+	defaultConsumerMaxWait      = time.Second
+	defaultMetadataFetchMaxWait = 100 * time.Millisecond
+	defaultMetadataFetchBytes   = 10 << 20
 )
 
 type Client interface {
@@ -39,12 +46,28 @@ type ContextClient interface {
 	GetPartitionsContext(ctx context.Context, topic string) ([]int, error)
 }
 
+type trackedConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (tc *trackedConn) Close() error {
+	err := tc.Conn.Close()
+	tc.once.Do(tc.onClose)
+	return err
+}
+
 type client struct {
 	addr        net.Addr
 	kafkaClient *kafka.Client
 	config      *config.Connector
 	transport   *kafka.Transport
 	dialer      *kafka.Dialer
+	dialCtx     context.Context
+	dialCancel  context.CancelFunc
+	connsMu     sync.Mutex
+	activeConns map[*trackedConn]struct{}
 }
 
 func (c *client) adminTimeout() time.Duration {
@@ -68,13 +91,36 @@ func (c *client) adminContext(parent context.Context) (context.Context, context.
 	return context.WithTimeout(parent, c.adminTimeout())
 }
 
-func (c *client) Close() error {
+// CancelDial aborts in-flight TCP dials, closes tracked active transport sockets,
+// and rejects subsequent dials with non-temporary context.Canceled so kafka.Writer
+// retries with MaxAttempts=math.MaxInt unwind promptly on shutdown.
+func (c *client) CancelDial() {
 	if c == nil {
-		return nil
+		return
+	}
+	if c.dialCancel != nil {
+		c.dialCancel()
 	}
 	if c.transport != nil {
 		c.transport.CloseIdleConnections()
 	}
+	c.connsMu.Lock()
+	conns := make([]*trackedConn, 0, len(c.activeConns))
+	for tc := range c.activeConns {
+		conns = append(conns, tc)
+	}
+	clear(c.activeConns)
+	c.connsMu.Unlock()
+	for _, tc := range conns {
+		_ = tc.Close()
+	}
+}
+
+func (c *client) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.CancelDial()
 	return nil
 }
 
@@ -85,6 +131,8 @@ func (c *client) GetEndOffsets(topic string, partitions []int) ([]kafka.Partitio
 func isTransientPartitionOffsetError(err error) bool {
 	return errors.Is(err, kafka.NotLeaderForPartition) ||
 		errors.Is(err, kafka.LeaderNotAvailable) ||
+		errors.Is(err, kafka.BrokerNotAvailable) ||
+		errors.Is(err, kafka.UnknownTopicOrPartition) ||
 		errors.Is(err, kafka.Unknown)
 }
 
@@ -165,6 +213,11 @@ func (c *client) GetEndOffsetsContext(ctx context.Context, topic string, partiti
 		}
 		if !isTransientPartitionOffsetError(err) || attempt == maxAttempts-1 {
 			return nil, err
+		}
+		if c.transport != nil {
+			// Drop cached leader pools so retries re-discover moved partition leaders
+			// instead of repeatedly hitting a stale broker for the full MetadataTTL.
+			c.transport.CloseIdleConnections()
 		}
 		lastErr = err
 		timer := time.NewTimer(backoff)
@@ -333,11 +386,228 @@ func (c *client) CheckTopics(topics []string) error {
 	return nil
 }
 
+func readProtocolBytes(b protocol.Bytes) ([]byte, error) {
+	if b == nil {
+		return nil, nil
+	}
+	defer func() { _ = b.Close() }()
+	return io.ReadAll(b)
+}
+
+func highestControlOffset(records kafka.RecordReader) (int64, bool) {
+	stream, ok := records.(*protocol.RecordStream)
+	if !ok {
+		return 0, false
+	}
+	var maxOffset int64
+	found := false
+	for _, entry := range stream.Records {
+		if cb, isCtrl := entry.(*protocol.ControlBatch); isCtrl {
+			if !found || cb.BaseOffset > maxOffset {
+				maxOffset = cb.BaseOffset
+				found = true
+			}
+		}
+	}
+	return maxOffset, found
+}
+
+func drainFetchedRecords(
+	records kafka.RecordReader,
+	topic string,
+	partition int,
+	cursor int64,
+	emit func(kafka.Message) bool,
+) (int64, bool, error) {
+	var maxSeen int64 = -1
+	for {
+		rec, rErr := records.ReadRecord()
+		if errors.Is(rErr, io.EOF) {
+			return maxSeen, true, nil
+		}
+		if rErr != nil {
+			return maxSeen, false, rErr
+		}
+		key, kErr := readProtocolBytes(rec.Key)
+		if kErr != nil {
+			return maxSeen, false, kErr
+		}
+		val, vErr := readProtocolBytes(rec.Value)
+		if vErr != nil {
+			return maxSeen, false, vErr
+		}
+		if rec.Offset > maxSeen {
+			maxSeen = rec.Offset
+		}
+		if cursor != kafka.FirstOffset && rec.Offset < cursor {
+			continue
+		}
+		msg := kafka.Message{
+			Topic:     topic,
+			Partition: partition,
+			Offset:    rec.Offset,
+			Key:       key,
+			Value:     val,
+			Headers:   rec.Headers,
+			Time:      rec.Time,
+		}
+		if !emit(msg) {
+			return maxSeen, false, nil
+		}
+	}
+}
+
+func nextFetchCursor(cursor, maxSeen, ctrlOffset int64, hasCtrl bool) (int64, bool) {
+	if maxSeen >= 0 {
+		next := maxSeen + 1
+		if hasCtrl && ctrlOffset+1 > next {
+			next = ctrlOffset + 1
+		}
+		return next, true
+	}
+	if hasCtrl {
+		next := ctrlOffset + 1
+		if cursor != kafka.FirstOffset && next <= cursor {
+			next = cursor + 1
+		}
+		return next, true
+	}
+	return 0, false
+}
+
+// FetchPartitionMessages scans a partition from startOffset up to lastOffset via
+// direct Fetch RPCs so compacted/purged tail tombstones, retention advances, and
+// transactional ControlBatch markers terminate cleanly instead of hanging in
+// kafka.Reader.ReadMessage until context timeout.
+func (c *client) FetchPartitionMessages(
+	ctx context.Context,
+	topic string,
+	partition int,
+	startOffset int64,
+	lastOffset int64,
+	emit func(kafka.Message) bool,
+) error {
+	cursor := startOffset
+	const maxTransientRetries = 6
+	transientRetries := 0
+	resetOutOfRange := false
+
+	for cursor == kafka.FirstOffset || cursor < lastOffset {
+		resp, err := c.kafkaClient.Fetch(ctx, &kafka.FetchRequest{
+			Addr:           c.addr,
+			Topic:          topic,
+			Partition:      partition,
+			Offset:         cursor,
+			MinBytes:       1,
+			MaxBytes:       defaultMetadataFetchBytes,
+			MaxWait:        defaultMetadataFetchMaxWait,
+			IsolationLevel: kafka.ReadUncommitted,
+		})
+		if err != nil {
+			if c.retryTransientFetch(ctx, err, &transientRetries, maxTransientRetries) {
+				continue
+			}
+			return err
+		}
+		records := resp.Records
+		if resp.Error != nil {
+			closeRecordReader(records)
+			nextCur, done, retry, handleErr := c.handleFetchError(
+				ctx, resp, cursor, lastOffset, &transientRetries, maxTransientRetries, &resetOutOfRange,
+			)
+			if handleErr != nil {
+				return handleErr
+			}
+			if done {
+				return nil
+			}
+			if retry {
+				cursor = nextCur
+				continue
+			}
+		}
+		transientRetries = 0
+
+		ctrlOffset, hasCtrl := highestControlOffset(records)
+		maxSeen, keepGoing, drainErr := drainFetchedRecords(records, topic, partition, cursor, emit)
+		closeRecordReader(records)
+		if drainErr != nil {
+			return drainErr
+		}
+		if !keepGoing {
+			return nil
+		}
+		nextCur, more := nextFetchCursor(cursor, maxSeen, ctrlOffset, hasCtrl)
+		if !more {
+			return nil
+		}
+		cursor = nextCur
+	}
+	return nil
+}
+
+func closeRecordReader(records kafka.RecordReader) {
+	if closer, ok := records.(io.Closer); ok && closer != nil {
+		_ = closer.Close()
+	}
+}
+
+func (c *client) retryTransientFetch(ctx context.Context, err error, transientRetries *int, maxTransient int) bool {
+	if !isTransientPartitionOffsetError(err) || *transientRetries >= maxTransient {
+		return false
+	}
+	*transientRetries++
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+	timer := time.NewTimer(time.Duration(*transientRetries) * 50 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *client) handleFetchError(
+	ctx context.Context,
+	resp *kafka.FetchResponse,
+	cursor, lastOffset int64,
+	transientRetries *int,
+	maxTransient int,
+	resetOutOfRange *bool,
+) (int64, bool, bool, error) {
+	if errors.Is(resp.Error, kafka.OffsetOutOfRange) {
+		if resp.LogStartOffset >= lastOffset && resp.LogStartOffset > 0 {
+			return 0, true, false, nil
+		}
+		if cursor != kafka.FirstOffset && resp.LogStartOffset > cursor {
+			return resp.LogStartOffset, false, true, nil
+		}
+		if !*resetOutOfRange {
+			*resetOutOfRange = true
+			return kafka.FirstOffset, false, true, nil
+		}
+	}
+	if c.retryTransientFetch(ctx, resp.Error, transientRetries, maxTransient) {
+		return cursor, false, true, nil
+	}
+	if ctx.Err() != nil {
+		return 0, false, false, ctx.Err()
+	}
+	return 0, false, false, resp.Error
+}
+
 func (c *client) Producer(completionHandler func(messages []kafka.Message, err error)) *kafka.Writer {
+	batchSize := c.config.Kafka.ProducerBatchSize
+	if batchSize <= 0 {
+		batchSize = math.MaxInt
+	}
 	return &kafka.Writer{
 		Addr:                   kafka.TCP(c.config.Kafka.Brokers...),
 		Balancer:               c.config.Kafka.GetBalancer(),
-		BatchSize:              c.config.Kafka.ProducerBatchSize,
+		BatchSize:              batchSize,
 		BatchBytes:             math.MaxInt,
 		BatchTimeout:           time.Nanosecond,
 		MaxAttempts:            c.config.Kafka.ProducerMaxAttempts,
@@ -353,11 +623,12 @@ func (c *client) Producer(completionHandler func(messages []kafka.Message, err e
 
 func (c *client) Consumer(topic string, partition int, startOffset int64) *kafka.Reader {
 	readerConfig := kafka.ReaderConfig{
-		Brokers:     c.config.Kafka.Brokers,
-		Topic:       topic,
-		Partition:   partition,
-		StartOffset: startOffset,
-		MaxWait:     defaultConsumerMaxWait,
+		Brokers:         c.config.Kafka.Brokers,
+		Topic:           topic,
+		Partition:       partition,
+		StartOffset:     startOffset,
+		MaxWait:         defaultConsumerMaxWait,
+		ReadLagInterval: -1,
 	}
 
 	if c.dialer != nil {
@@ -376,11 +647,11 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 	if strings.TrimSpace(topic) == "" {
 		return errors.New("topic is empty")
 	}
-	if partition <= 0 {
-		return fmt.Errorf("partition must be positive (got %d)", partition)
+	if partition <= 0 || partition > math.MaxInt32 {
+		return fmt.Errorf("partition must be between 1 and %d (got %d)", math.MaxInt32, partition)
 	}
-	if replicationFactor <= 0 {
-		return fmt.Errorf("replicationFactor must be positive (got %d)", replicationFactor)
+	if replicationFactor <= 0 || replicationFactor > math.MaxInt16 {
+		return fmt.Errorf("replicationFactor must be between 1 and %d (got %d)", math.MaxInt16, replicationFactor)
 	}
 
 	minInsyncReplicas := min(2, replicationFactor)
@@ -430,6 +701,83 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 	return nil
 }
 
+func buildEffectiveMetadataTopics(cfg *config.Connector) []string {
+	if len(cfg.Kafka.MetadataTopics) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(cfg.Kafka.MetadataTopics)+len(cfg.Kafka.CollectionTopicMapping)+2)
+	out := make([]string, 0, len(cfg.Kafka.MetadataTopics)+len(cfg.Kafka.CollectionTopicMapping)+2)
+	add := func(topic string) {
+		t := strings.TrimSpace(topic)
+		if t == "" {
+			return
+		}
+		if _, exists := seen[t]; exists {
+			return
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	for _, t := range cfg.Kafka.MetadataTopics {
+		add(t)
+	}
+	for _, t := range cfg.Kafka.CollectionTopicMapping {
+		add(t)
+	}
+	add(cfg.Kafka.RejectionLog.Topic)
+	switch strings.TrimSpace(cfg.Dcp.Metadata.Type) {
+	case "kafka":
+		add(cfg.Dcp.Metadata.Config["topic"])
+	case "connect":
+		if t := strings.TrimSpace(cfg.Dcp.Metadata.Config["topic"]); t != "" {
+			add(t)
+		} else {
+			add(defaultConnectOffsetsTopic)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (c *client) dialTracked(baseDialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if c.dialCtx.Err() != nil {
+			return nil, context.Canceled
+		}
+		mergedCtx, cancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(c.dialCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		raw, err := baseDialer.DialContext(mergedCtx, network, address)
+		if err != nil {
+			if c.dialCtx.Err() != nil {
+				return nil, context.Canceled
+			}
+			return nil, err
+		}
+		var tc *trackedConn
+		tc = &trackedConn{
+			Conn: raw,
+			onClose: func() {
+				c.connsMu.Lock()
+				delete(c.activeConns, tc)
+				c.connsMu.Unlock()
+			},
+		}
+		c.connsMu.Lock()
+		if c.dialCtx.Err() != nil {
+			c.connsMu.Unlock()
+			_ = raw.Close()
+			return nil, context.Canceled
+		}
+		c.activeConns[tc] = struct{}{}
+		c.connsMu.Unlock()
+		return tc, nil
+	}
+}
+
 // NewClientWithError creates a Kafka client and returns any configuration or TLS setup error
 // instead of panicking.
 func NewClientWithError(cfg *config.Connector) (Client, error) {
@@ -448,18 +796,32 @@ func NewClientWithError(cfg *config.Connector) (Client, error) {
 		timeout = defaultAdminTimeout
 	}
 
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	baseDialer := &net.Dialer{
+		Timeout: defaultDialTimeout,
+	}
+
 	newClient := &client{
 		addr: addr,
 		kafkaClient: &kafka.Client{
 			Addr:    addr,
 			Timeout: timeout,
 		},
-		config: clonedCfg,
-		transport: &kafka.Transport{
-			MetadataTTL:    clonedCfg.Kafka.MetadataTTL,
-			MetadataTopics: clonedCfg.Kafka.MetadataTopics,
-			ClientID:       clonedCfg.Kafka.ClientID,
+		config:      clonedCfg,
+		dialCtx:     dialCtx,
+		dialCancel:  dialCancel,
+		activeConns: make(map[*trackedConn]struct{}),
+		dialer: &kafka.Dialer{
+			Timeout:   defaultDialTimeout,
+			DualStack: true,
+			ClientID:  clonedCfg.Kafka.ClientID,
 		},
+	}
+	newClient.transport = &kafka.Transport{
+		MetadataTTL:    clonedCfg.Kafka.MetadataTTL,
+		MetadataTopics: buildEffectiveMetadataTopics(clonedCfg),
+		ClientID:       clonedCfg.Kafka.ClientID,
+		Dial:           newClient.dialTracked(baseDialer),
 	}
 
 	if !clonedCfg.Kafka.SecureConnection {
@@ -469,6 +831,7 @@ func NewClientWithError(cfg *config.Connector) (Client, error) {
 			clonedCfg.Kafka.InterCA != "" || clonedCfg.Kafka.InterCAPath != "" ||
 			(clonedCfg.Kafka.TLS != nil && (clonedCfg.Kafka.TLS.SkipVerify ||
 				len(clonedCfg.Kafka.TLS.Cert) > 0 || len(clonedCfg.Kafka.TLS.Key) > 0)) {
+			dialCancel()
 			return nil, errors.New("kafka: TLS, CA, and SCRAM settings require secureConnection=true")
 		}
 	}
@@ -476,18 +839,14 @@ func NewClientWithError(cfg *config.Connector) (Client, error) {
 	if clonedCfg.Kafka.SecureConnection {
 		tlsCfg, err := newTLSContentFromConfig(clonedCfg.Kafka)
 		if err != nil {
+			dialCancel()
 			return nil, err
 		}
 
 		newClient.transport.TLS = tlsCfg.config
 		newClient.transport.SASL = tlsCfg.sasl
-
-		newClient.dialer = &kafka.Dialer{
-			Timeout:       defaultDialTimeout,
-			DualStack:     true,
-			TLS:           tlsCfg.config,
-			SASLMechanism: tlsCfg.sasl,
-		}
+		newClient.dialer.TLS = tlsCfg.config
+		newClient.dialer.SASLMechanism = tlsCfg.sasl
 	}
 
 	newClient.kafkaClient.Transport = newClient.transport

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,14 +125,7 @@ func (s *kafkaMetadata) LoadContext(
 	requested := buildRequestedSet(vbIDs)
 	loaded := make(map[uint16]loadedCheckpointEntry, len(requested))
 
-	newReader := s.readerFactory
-	if newReader == nil {
-		newReader = func(topic string, partition int, startOffset int64) topicMessageReader {
-			return s.kafkaClient.Consumer(topic, partition, startOffset)
-		}
-	}
-
-	err := readTopicMessages(ctx, s.kafkaClient, newReader, s.topic, func(m kafka.Message) {
+	err := readTopicMessages(ctx, s.kafkaClient, s.readerFactory, s.topic, func(m kafka.Message) {
 		vbID, matched := parseCheckpointVbID(string(m.Key), s.groupName)
 		if !matched {
 			return
@@ -206,12 +200,15 @@ func parsePositiveIntConfig(cfg map[string]string, key string, defaultVal int) (
 	return val, nil
 }
 
-// NewKafkaMetadataWithError initializes a compacted-topic Kafka checkpoint store
-// and returns any validation or topic setup error instead of panicking.
-func NewKafkaMetadataWithError(
+// NewKafkaMetadataWithOptions initializes a compacted-topic Kafka checkpoint store.
+// It checks whether the topic already exists and is compacted before attempting creation
+// so clusters without CreateTopics ACLs work on restart, and skips topic creation
+// entirely when readOnly is true.
+func NewKafkaMetadataWithOptions(
 	kafkaClient gKafka.Client,
 	kafkaMetadataConfig map[string]string,
 	groupName string,
+	readOnly bool,
 ) (metadata.Metadata, error) {
 	if kafkaClient == nil {
 		return nil, errors.New("kafka client cannot be nil")
@@ -236,6 +233,9 @@ func NewKafkaMetadataWithError(
 	if err != nil {
 		return nil, err
 	}
+	if partition > math.MaxInt32 {
+		return nil, fmt.Errorf("partition must be <= %d (got %d)", math.MaxInt32, partition)
+	}
 
 	replicationFactor, err := parsePositiveIntConfig(
 		kafkaMetadataConfig,
@@ -245,22 +245,51 @@ func NewKafkaMetadataWithError(
 	if err != nil {
 		return nil, err
 	}
-
-	err = kafkaClient.CreateCompactedTopic(topic, partition, replicationFactor)
-	if err != nil && !errors.Is(err, kafka.TopicAlreadyExists) {
-		return nil, err
+	if replicationFactor > math.MaxInt16 {
+		return nil, fmt.Errorf("replicationFactor must be <= %d (got %d)", math.MaxInt16, replicationFactor)
 	}
 
-	if err = kafkaClient.CheckTopicIsCompacted(topic); err != nil {
+	if err = ensureCompactedMetadataTopic(kafkaClient, topic, partition, replicationFactor, readOnly); err != nil {
 		return nil, err
 	}
 
 	return &kafkaMetadata{
 		kafkaClient: kafkaClient,
-		writer:      newKeyAffineWriter(kafkaClient),
+		writer:      newKeyAffineWriter(kafkaClient, &kafka.Hash{}),
 		topic:       topic,
 		groupName:   groupName,
 	}, nil
+}
+
+func ensureCompactedMetadataTopic(
+	kafkaClient gKafka.Client,
+	topic string,
+	partition int,
+	replicationFactor int,
+	readOnly bool,
+) error {
+	err := kafkaClient.CheckTopicIsCompacted(topic)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, kafka.UnknownTopicOrPartition) || readOnly {
+		return err
+	}
+	if createErr := kafkaClient.CreateCompactedTopic(topic, partition, replicationFactor); createErr != nil &&
+		!errors.Is(createErr, kafka.TopicAlreadyExists) {
+		return createErr
+	}
+	return kafkaClient.CheckTopicIsCompacted(topic)
+}
+
+// NewKafkaMetadataWithError initializes a compacted-topic Kafka checkpoint store
+// and returns any validation or topic setup error instead of panicking.
+func NewKafkaMetadataWithError(
+	kafkaClient gKafka.Client,
+	kafkaMetadataConfig map[string]string,
+	groupName string,
+) (metadata.Metadata, error) {
+	return NewKafkaMetadataWithOptions(kafkaClient, kafkaMetadataConfig, groupName, false)
 }
 
 func NewKafkaMetadata(

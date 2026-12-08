@@ -197,17 +197,24 @@ func (b *Batch) recordTopicOutcome(topic string, success bool) {
 }
 
 func (b *Batch) recordTopicOutcomeBytes(topic string, byteSize int64, success bool) {
+	b.recordSingleTopicStat(topic, 1, byteSize, success)
+}
+
+func (b *Batch) recordSingleTopicStat(topic string, count, byteSize int64, success bool) {
+	if count <= 0 && byteSize <= 0 {
+		return
+	}
 	b.metricMu.Lock()
 	if success {
 		if b.topicSuccessCounter == nil {
 			b.topicSuccessCounter = make(map[string]topicStat)
 		}
-		incrementBoundedTopicStat(b.topicSuccessCounter, topic, 1, byteSize)
+		incrementBoundedTopicStat(b.topicSuccessCounter, topic, count, byteSize)
 	} else {
 		if b.topicErrorCounter == nil {
 			b.topicErrorCounter = make(map[string]topicStat)
 		}
-		incrementBoundedTopicStat(b.topicErrorCounter, topic, 1, byteSize)
+		incrementBoundedTopicStat(b.topicErrorCounter, topic, count, byteSize)
 	}
 	b.metricMu.Unlock()
 }
@@ -397,20 +404,24 @@ func (b *Batch) SnapshotMetrics() MetricSnapshot {
 	snap.BatchSize = b.lastBatchSize
 	snap.BatchByteSize = b.lastBatchByteSize
 
+	var msgs []TopicMessageMetricCount
 	total := len(b.topicSuccessCounter) + len(b.topicErrorCounter)
 	if total > 0 {
-		msgs := make([]TopicMessageMetricCount, 0, total)
+		msgs = make([]TopicMessageMetricCount, 0, total)
 		msgs = appendTopicCounts(msgs, "success", b.topicSuccessCounter)
 		msgs = appendTopicCounts(msgs, "error", b.topicErrorCounter)
+	}
+	b.metricMu.Unlock()
+
+	if len(msgs) > 1 {
 		sort.Slice(msgs, func(i, j int) bool {
 			if msgs[i].Result != msgs[j].Result {
 				return msgs[i].Result < msgs[j].Result
 			}
 			return msgs[i].Topic < msgs[j].Topic
 		})
-		snap.Messages = msgs
 	}
-	b.metricMu.Unlock()
+	snap.Messages = msgs
 
 	snap.BatchInFlight = b.batchInFlight.Load()
 	snap.BatchRequestSuccessTotal = b.batchRequestSuccessTotal.Load()

@@ -68,11 +68,30 @@ func (k *keyElement) UnmarshalJSON(data []byte) error {
 }
 
 type valueElement struct {
-	VBUuid                 uint64 `json:"vbuuid"`
-	CollectionsManifestUid int    `json:"collectionsManifestUid"`
-	SnapshotEndSeqNo       uint64 `json:"snapshotEndSeqno"`
-	BySeqNo                uint64 `json:"bySeqno"`
-	SnapshotStartSeqNo     uint64 `json:"snapshotStartSeqno"`
+	VBUuid                 *uint64 `json:"vbuuid"`
+	CollectionsManifestUid uint64  `json:"collectionsManifestUid"`
+	SnapshotEndSeqNo       *uint64 `json:"snapshotEndSeqno"`
+	BySeqNo                *uint64 `json:"bySeqno"`
+	SnapshotStartSeqNo     *uint64 `json:"snapshotStartSeqno"`
+}
+
+func (el *valueElement) isValid() bool {
+	return el != nil &&
+		el.VBUuid != nil &&
+		el.BySeqNo != nil &&
+		el.SnapshotStartSeqNo != nil &&
+		el.SnapshotEndSeqNo != nil
+}
+
+func uint64Ptr(v uint64) *uint64 {
+	return &v
+}
+
+func derefUint64(p *uint64) uint64 {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // SupportsDirtyOnlySave informs go-dcp that each vBucket is stored as an independent Connect offset key.
@@ -134,11 +153,11 @@ func (s *connectMetadata) SaveContext(
 		}
 
 		value, err := jsoniter.Marshal(&valueElement{
-			VBUuid:                 document.Checkpoint.VbUUID,
+			VBUuid:                 uint64Ptr(document.Checkpoint.VbUUID),
 			CollectionsManifestUid: 1,
-			SnapshotEndSeqNo:       snapEnd,
-			BySeqNo:                document.Checkpoint.SeqNo,
-			SnapshotStartSeqNo:     snapStart,
+			SnapshotEndSeqNo:       uint64Ptr(snapEnd),
+			BySeqNo:                uint64Ptr(document.Checkpoint.SeqNo),
+			SnapshotStartSeqNo:     uint64Ptr(snapStart),
 		})
 		if err != nil {
 			return err
@@ -177,7 +196,7 @@ func (s *connectMetadata) SaveResetContext(
 func (s *connectMetadata) parseConnectKey(raw []byte) (uint16, bool) {
 	var key []keyElement
 	if err := jsoniter.Unmarshal(raw, &key); err != nil {
-		logger.Log.Warn("connect metadata key unmarshal error", "error", err)
+		logger.Log.Debug("ignoring non-couchbase connect metadata key", "error", err)
 		return 0, false
 	}
 	if len(key) == 0 || len(key)%2 != 0 {
@@ -228,14 +247,7 @@ func (s *connectMetadata) LoadContext(
 	requested := buildRequestedSet(vbIDs)
 	loaded := make(map[uint16]loadedCheckpointEntry, len(requested))
 
-	newReader := s.readerFactory
-	if newReader == nil {
-		newReader = func(topic string, partition int, startOffset int64) topicMessageReader {
-			return s.kafkaClient.Consumer(topic, partition, startOffset)
-		}
-	}
-
-	err := readTopicMessages(ctx, s.kafkaClient, newReader, s.topic, func(m kafka.Message) {
+	err := readTopicMessages(ctx, s.kafkaClient, s.readerFactory, s.topic, func(m kafka.Message) {
 		vbID, matched := s.parseConnectKey(m.Key)
 		if !matched {
 			return
@@ -249,7 +261,7 @@ func (s *connectMetadata) LoadContext(
 		}
 
 		var value *valueElement
-		if uErr := jsoniter.Unmarshal(m.Value, &value); uErr != nil || value == nil {
+		if uErr := jsoniter.Unmarshal(m.Value, &value); uErr != nil || !value.isValid() {
 			logger.Log.Warn("connect metadata value unmarshal error", "vbID", vbID, "error", uErr)
 			recordCheckpointEntry(loaded, vbID, m, newCorruptedCheckpoint(bucketUUID), false)
 			return
@@ -300,11 +312,11 @@ func NewCheckpointDocumentFromValueElement(el *valueElement, bucketUUID string) 
 	}
 	return &models.CheckpointDocument{
 		Checkpoint: &models.CheckpointDocumentCheckpoint{
-			VbUUID: el.VBUuid,
-			SeqNo:  el.BySeqNo,
+			VbUUID: derefUint64(el.VBUuid),
+			SeqNo:  derefUint64(el.BySeqNo),
 			Snapshot: &models.CheckpointDocumentSnapshot{
-				StartSeqNo: el.SnapshotStartSeqNo,
-				EndSeqNo:   el.SnapshotEndSeqNo,
+				StartSeqNo: derefUint64(el.SnapshotStartSeqNo),
+				EndSeqNo:   derefUint64(el.SnapshotEndSeqNo),
 			},
 		},
 		BucketUUID: bucketUUID,
@@ -322,6 +334,12 @@ func NewConnectMetadataWithConfig(
 	if kafkaClient == nil {
 		return nil, errors.New("kafka client cannot be nil")
 	}
+	if strings.TrimSpace(groupName) == "" {
+		return nil, errors.New("groupName cannot be empty")
+	}
+	if strings.TrimSpace(bucketName) == "" {
+		return nil, errors.New("bucketName cannot be empty")
+	}
 	topic := defaultConnectMetadataTopic
 	if rawTopic, ok := metadataConfig["topic"]; ok {
 		trimmed := strings.TrimSpace(rawTopic)
@@ -330,9 +348,12 @@ func NewConnectMetadataWithConfig(
 		}
 		topic = trimmed
 	}
+	if err := kafkaClient.CheckTopicIsCompacted(topic); err != nil {
+		return nil, err
+	}
 	return &connectMetadata{
 		kafkaClient: kafkaClient,
-		writer:      newKeyAffineWriter(kafkaClient),
+		writer:      newKeyAffineWriter(kafkaClient, kafka.Murmur2Balancer{}),
 		topic:       topic,
 		groupName:   groupName,
 		bucketName:  bucketName,
@@ -344,11 +365,10 @@ func NewConnectMetadata(
 	groupName string,
 	bucketName string,
 ) metadata.Metadata {
-	return &connectMetadata{
-		kafkaClient: kafkaClient,
-		writer:      newKeyAffineWriter(kafkaClient),
-		topic:       defaultConnectMetadataTopic,
-		groupName:   groupName,
-		bucketName:  bucketName,
+	md, err := NewConnectMetadataWithConfig(kafkaClient, nil, groupName, bucketName)
+	if err != nil {
+		logger.Log.Error("error while connect metadata", "error", err)
+		panic(err)
 	}
+	return md
 }

@@ -45,7 +45,9 @@ type Batch struct {
 	batchTicker                *time.Ticker
 	batchCommitTicker          *time.Ticker
 	Writer                     *kafka.Writer
+	handlerWriter              *kafka.Writer
 	writerOverride             messageWriter
+	cancelDial                 func()
 	dcpCheckpointCommit        func()
 	metric                     *Metric
 	pipeline                   *producerPipeline
@@ -115,6 +117,7 @@ type Batch struct {
 	explicitClose              atomic.Bool
 	syncCanceled               atomic.Bool
 	closing                    atomic.Bool
+	finiteMode                 bool
 	isDcpRebalancing           bool
 }
 
@@ -149,7 +152,7 @@ func newBatch(
 		sinkResponseHandler:  sinkResponseHandler,
 	}
 	if b.concurrentRequest > 1 {
-		b.pipeline = newProducerPipeline(b.concurrentRequest)
+		b.pipeline = newProducerPipeline(b.concurrentRequest, b.batchLimit)
 	}
 	return b
 }
@@ -328,14 +331,11 @@ func (b *Batch) MarkExplicitClose() {
 	b.MarkShuttingDown()
 }
 
-func (b *Batch) isShutdownCancellation(err error) bool {
-	if b.requestContext().Err() != nil {
-		return true
-	}
+func (b *Batch) isSingleShutdownErr(err error) bool {
 	if errors.Is(err, context.Canceled) && (b.closing.Load() || b.shuttingDown.Load()) {
 		return true
 	}
-	if b.closing.Load() || b.explicitClose.Load() {
+	if b.closing.Load() || b.explicitClose.Load() || (b.shuttingDown.Load() && !b.finiteMode) {
 		return errors.Is(err, context.DeadlineExceeded) ||
 			errors.Is(err, os.ErrDeadlineExceeded) ||
 			errors.Is(err, net.ErrClosed)
@@ -343,13 +343,33 @@ func (b *Batch) isShutdownCancellation(err error) bool {
 	return false
 }
 
+func (b *Batch) isShutdownCancellation(err error) bool {
+	if b.requestContext().Err() != nil {
+		return true
+	}
+	var writeErrors kafka.WriteErrors
+	if errors.As(err, &writeErrors) && len(writeErrors) > 0 {
+		sawErr := false
+		for _, we := range writeErrors {
+			if we == nil {
+				continue
+			}
+			sawErr = true
+			if !b.isSingleShutdownErr(we) {
+				return false
+			}
+		}
+		return sawErr
+	}
+	return b.isSingleShutdownErr(err)
+}
+
 func (b *Batch) isShutdownPanicVal(v any) bool {
 	err, ok := v.(error)
 	if !ok {
 		return false
 	}
-	return errors.Is(err, errShutdownCanceled) ||
-		(errors.Is(err, context.Canceled) && (b.isClosed() || b.requestContext().Err() != nil))
+	return errors.Is(err, errShutdownCanceled) || b.isShutdownCancellation(err)
 }
 
 func (b *Batch) recordSyncFatal(val any) {
@@ -440,6 +460,9 @@ func (b *Batch) Cancel() {
 	}
 	if b.pipeline != nil {
 		b.pipeline.wake()
+	}
+	if b.cancelDial != nil {
+		b.cancelDial()
 	}
 }
 
@@ -617,6 +640,9 @@ func (b *Batch) Close() {
 			b.batchCommitTicker.Stop()
 		}
 		b.loopMu.Unlock()
+		if b.pipeline != nil {
+			b.pipeline.wake()
+		}
 
 		// Flush any buffered legacy messages before shutting down.
 		b.flushLock.Lock()
@@ -645,18 +671,38 @@ func (b *Batch) closeWriter() error {
 		extras := b.extraWriters
 		b.extraWriters = nil
 		b.idleExtraWriters = nil
+		hw := b.handlerWriter
 		b.writerPoolMu.Unlock()
+
+		toClose := make([]messageWriter, 0, len(extras)+2)
 		if w := b.activeWriter(); w != nil {
-			b.writerCloseErr = w.Close()
+			toClose = append(toClose, w)
+		}
+		if hw != nil && hw != b.Writer {
+			toClose = append(toClose, hw)
 		}
 		for _, ew := range extras {
-			if ew == nil {
-				continue
-			}
-			if err := ew.Close(); err != nil && b.writerCloseErr == nil {
-				b.writerCloseErr = err
+			if ew != nil {
+				toClose = append(toClose, ew)
 			}
 		}
+
+		var errMu sync.Mutex
+		var wg sync.WaitGroup
+		for _, w := range toClose {
+			wg.Add(1)
+			go func(cw messageWriter) {
+				defer wg.Done()
+				if err := cw.Close(); err != nil {
+					errMu.Lock()
+					if b.writerCloseErr == nil {
+						b.writerCloseErr = err
+					}
+					errMu.Unlock()
+				}
+			}(w)
+		}
+		wg.Wait()
 	})
 	return b.writerCloseErr
 }
@@ -911,6 +957,7 @@ func (b *Batch) processBatchSync(
 		clear(chunk)
 		chunk = chunk[:0]
 		chunkBytes = 0
+		latestTime = time.Time{}
 		return ok
 	}
 
@@ -954,10 +1001,10 @@ func (b *Batch) rotateFullSlot(slot *batchSlot, addBytes int64) (*batchSlot, boo
 	if !exceed {
 		return slot, false, true
 	}
-	b.recordFlushReason(reason)
 	if !b.pipeline.submit(b, slot, nil, nil, false) {
 		return nil, false, false
 	}
+	b.recordFlushReason(reason)
 	next, ok := b.pipeline.acquireSlot(b, b.batchLimit)
 	return next, true, ok
 }
@@ -993,8 +1040,10 @@ func (b *Batch) processBatchPipelined(
 		evTime, msgs := mapAt(i)
 		for _, msg := range msgs {
 			msgBytes := messageSize(msg)
+			cur := slot
+			slot = nil
 			var rotated bool
-			slot, rotated, ok = b.rotateFullSlot(slot, msgBytes)
+			slot, rotated, ok = b.rotateFullSlot(cur, msgBytes)
 			if !ok {
 				return
 			}
@@ -1010,12 +1059,14 @@ func (b *Batch) processBatchPipelined(
 		if r, full := b.postAppendFlushReason(len(slot.messages), slot.byteSize); full {
 			reason = r
 		}
-		b.recordFlushReason(reason)
 		cur := slot
 		slot = nil
 		mappingActive = false
-		if b.pipeline.submit(b, cur, ackFn, commitFn, true) && b.isForceCommit() {
-			b.pipeline.drain(!b.isStopping() && !b.isClosed())
+		if b.pipeline.submit(b, cur, ackFn, commitFn, true) {
+			b.recordFlushReason(reason)
+			if b.isForceCommit() {
+				b.pipeline.drain(!b.isStopping() && !b.isClosed())
+			}
 		}
 		return
 	}
@@ -1053,6 +1104,63 @@ func countTopicStats(msgs []kafka.Message) map[string]topicStat {
 		stats[msgs[i].Topic] = st
 	}
 	return stats
+}
+
+func (b *Batch) recordUniformOrMixedBatchStats(msgs []kafka.Message, totalEstBytes int64, success bool) {
+	if len(msgs) == 0 {
+		return
+	}
+	firstTopic := msgs[0].Topic
+	uniform := true
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i].Topic != firstTopic {
+			uniform = false
+			break
+		}
+	}
+	if uniform {
+		var recordBytes int64
+		if totalEstBytes >= recordBatchV2HeaderBytes {
+			recordBytes = totalEstBytes - recordBatchV2HeaderBytes
+		} else {
+			for i := range msgs {
+				recordBytes += messageSize(msgs[i])
+			}
+		}
+		b.recordSingleTopicStat(firstTopic, int64(len(msgs)), recordBytes, success)
+		return
+	}
+	b.recordBatchTopicStats(countTopicStats(msgs), success)
+}
+
+func (b *Batch) recordFailedBatchStats(pending []kafka.Message, writeErrors kafka.WriteErrors) {
+	if len(writeErrors) > 0 && len(writeErrors) == len(pending) {
+		var okStats, errStats map[string]topicStat
+		for i, we := range writeErrors {
+			msgBytes := messageSize(pending[i])
+			if we == nil {
+				if okStats == nil {
+					okStats = make(map[string]topicStat)
+				}
+				st := okStats[pending[i].Topic]
+				st.count++
+				st.bytes += msgBytes
+				okStats[pending[i].Topic] = st
+				continue
+			}
+			if errStats == nil {
+				errStats = make(map[string]topicStat)
+			}
+			st := errStats[pending[i].Topic]
+			st.count++
+			st.bytes += msgBytes
+			errStats[pending[i].Topic] = st
+		}
+		b.recordBatchTopicStats(okStats, true)
+		b.recordBatchTopicStats(errStats, false)
+		return
+	}
+	b.recordBatchTopicStats(countTopicStats(pending), false)
 }
 
 type pendingChunk struct {
@@ -1101,6 +1209,27 @@ func (b *Batch) finalizeMessageOutcome(ctx context.Context, msg kafka.Message, e
 	}
 }
 
+func hasSplitKeyOrderingConflict(
+	msgs []kafka.Message,
+	writeErrors kafka.WriteErrors,
+	maxSucceededByKey map[string]int,
+) bool {
+	if len(maxSucceededByKey) == 0 {
+		return false
+	}
+	// Never re-split an earlier MessageSizeTooLarge record if a later record for
+	// the same (topic, key) already succeeded, or stale state could overwrite newer data.
+	for i, we := range writeErrors {
+		if we == nil || !errors.Is(we, kafka.MessageSizeTooLarge) || len(msgs[i].Key) == 0 {
+			continue
+		}
+		if maxIdx, ok := maxSucceededByKey[msgs[i].Topic+"\x00"+string(msgs[i].Key)]; ok && i < maxIdx {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Batch) trySplitWriteErrors(
 	ctx context.Context,
 	msgs []kafka.Message,
@@ -1111,8 +1240,15 @@ func (b *Batch) trySplitWriteErrors(
 	}
 	tooLargeCount := 0
 	hasOtherErr := false
-	for _, we := range writeErrors {
+	var maxSucceededByKey map[string]int
+	for i, we := range writeErrors {
 		if we == nil {
+			if len(msgs[i].Key) > 0 {
+				if maxSucceededByKey == nil {
+					maxSucceededByKey = make(map[string]int)
+				}
+				maxSucceededByKey[msgs[i].Topic+"\x00"+string(msgs[i].Key)] = i
+			}
 			continue
 		}
 		if errors.Is(we, kafka.MessageSizeTooLarge) {
@@ -1122,6 +1258,9 @@ func (b *Batch) trySplitWriteErrors(
 		}
 	}
 	if tooLargeCount <= 1 || (b.sinkResponseHandler == nil && hasOtherErr) {
+		return nil, false
+	}
+	if hasSplitKeyOrderingConflict(msgs, writeErrors, maxSucceededByKey) {
 		return nil, false
 	}
 
@@ -1178,15 +1317,21 @@ func (b *Batch) handleFlushError(
 		}
 	}
 
-	b.recordBatchTopicStats(countTopicStats(pending), false)
+	b.recordFailedBatchStats(pending, writeErrors)
 	safeErr := fmt.Errorf("batch producer flush error: %s", config.SanitizeURLCredentialsInText(err.Error()))
 	logger.Log.Error("error while flush", "error", safeErr)
 	panic(fmt.Errorf("batch producer flush error: %w", err))
 }
 
 func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
+	if b.requestContext().Err() != nil {
+		return true
+	}
 	w, releaseWriter := b.acquireWriter()
 	if w == nil {
+		if b.requestContext().Err() != nil {
+			return true
+		}
 		panic(errors.New("batch producer writer is nil"))
 	}
 	if releaseWriter != nil {
@@ -1218,7 +1363,7 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 		b.recordProduceMetrics(elapsed, len(top.msgs), top.bytes, err)
 
 		if err == nil {
-			b.recordBatchTopicStats(countTopicStats(top.msgs), true)
+			b.recordUniformOrMixedBatchStats(top.msgs, top.bytes, true)
 			if b.sinkResponseHandler != nil {
 				b.handleResponseSuccess(reqCtx, top.msgs)
 			}

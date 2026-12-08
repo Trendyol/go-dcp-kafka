@@ -34,6 +34,7 @@ type Collector struct {
 	pipelineKeyConflictWaitTotal *prometheus.Desc
 	checkpointCommitTotal        *prometheus.Desc
 	rejectionLogTotal            *prometheus.Desc
+	rejectionLogTruncatedTotal   *prometheus.Desc
 	messageTotal                 *prometheus.Desc
 	messageBytesTotal            *prometheus.Desc
 }
@@ -65,6 +66,7 @@ func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
 		s.pipelineKeyConflictWaitTotal,
 		s.checkpointCommitTotal,
 		s.rejectionLogTotal,
+		s.rejectionLogTruncatedTotal,
 		s.messageTotal,
 		s.messageBytesTotal,
 	}
@@ -162,7 +164,7 @@ func (s *Collector) Collect(ch chan<- prometheus.Metric) {
 
 	emitConstMetric(ch, s.rejectionLogTotal, prometheus.CounterValue, float64(snap.RejectionLogSuccessTotal), "success")
 	emitConstMetric(ch, s.rejectionLogTotal, prometheus.CounterValue, float64(snap.RejectionLogErrorTotal), "error")
-	emitConstMetric(ch, s.rejectionLogTotal, prometheus.CounterValue, float64(snap.RejectionLogTruncatedTotal), "truncated")
+	emitConstMetric(ch, s.rejectionLogTruncatedTotal, prometheus.CounterValue, float64(snap.RejectionLogTruncatedTotal))
 
 	for _, msg := range snap.Messages {
 		emitConstMetric(ch, s.messageTotal, prometheus.CounterValue, float64(msg.Count), msg.Result, msg.Topic)
@@ -300,8 +302,13 @@ func (s *Collector) initCounterDescs() {
 	s.rejectionLogTotal = newDesc(
 		"kafka_connector_rejection_log",
 		"total",
-		"Total dead-letter records handled by RejectionLogSinkResponseHandler by outcome or truncation.",
+		"Total dead-letter records handled by RejectionLogSinkResponseHandler by outcome.",
 		"result",
+	)
+	s.rejectionLogTruncatedTotal = newDesc(
+		"kafka_connector_rejection_log_truncated",
+		"total",
+		"Total dead-letter records whose payload, key, error, or headers were truncated to fit within the broker size budget.",
 	)
 	s.messageTotal = newDesc(
 		"kafka_connector_message",

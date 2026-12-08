@@ -189,7 +189,7 @@ func TestPipelineAckPanicAndShutdownCancel(t *testing.T) {
 	// Pipelined shutdown cancellation wakes blocked waiter without latching fatal error.
 	entered := make(chan struct{})
 	bCancel := newBatch(time.Second, 0, nil, 1, 1024, 1, nil, nil)
-	bCancel.pipeline = newProducerPipeline(1)
+	bCancel.pipeline = newProducerPipeline(1, 1)
 	bCancel.shutdownDrainTimeout = 50 * time.Millisecond
 	bCancel.writerOverride = &fakeMessageWriter{
 		writeFn: func(ctx context.Context, _ []kafka.Message) error {
@@ -258,7 +258,7 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 		t.Fatalf("expected defaultMaxRetainedKeys for sizeLimit=0")
 	}
 
-	p := newProducerPipeline(2)
+	p := newProducerPipeline(2, 4)
 	p.recycleSlot(nil, 4)
 
 	// Exercise batchSlot.reset when batchKeys exceeds maxCap (64).
@@ -266,7 +266,7 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 	for i := range 70 {
 		bigSlot.add(kafka.Message{Topic: "t", Key: []byte(fmt.Sprintf("k-%d", i))}, 10, time.Time{})
 	}
-	bigSlot.reset(4, false)
+	bigSlot.reset(4)
 	if len(bigSlot.batchKeys) != 0 || bigSlot.byteSize != 0 {
 		t.Fatalf("expected bigSlot reset cleanly")
 	}
@@ -396,8 +396,13 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 	}
 	b.Close()
 
-	// Exercise activeKeys map shrink when peakActiveKeys exceeds defaultMaxRetainedKeys (4096).
-	bShrink := newBatch(time.Second, 0, nil, 5000, 10*1024*1024, 2, nil, nil)
+	// Default retention scales to maxInFlight * batchLimit so steady-state pipelines don't thrash activeKeys.
+	if got := newProducerPipeline(4, 2000).maxRetainedKeys; got != 8000 {
+		t.Fatalf("expected maxRetainedKeys=8000 for 4x2000, got %d", got)
+	}
+
+	// Exercise activeKeys map shrink when peakActiveKeys exceeds maxRetainedKeys (4096 when batchLimit=0).
+	bShrink := newBatch(time.Second, 0, nil, 0, 10*1024*1024, 2, nil, nil)
 	bShrink.writerOverride = &fakeMessageWriter{}
 	bShrink.ProcessBatch(4100, func(i int) (time.Time, []kafka.Message) {
 		return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("key-%d", i))}}
@@ -407,4 +412,39 @@ func TestPipelineFatalPropagationCompactionAndConflictBranches(t *testing.T) {
 		t.Fatalf("expected activeKeys map reset after >4096 peak keys, got %d", bShrink.pipeline.peakActiveKeys)
 	}
 	bShrink.Close()
+
+	// Spurious cond.Broadcast wakeups increment slotWaitTotal and keyConflictWaitTotal at most once per submit.
+	bWait := newBatch(time.Second, 0, nil, 2, 1024, 2, nil, nil)
+	bWait.writerOverride = &fakeMessageWriter{}
+	bWait.pipeline.mu.Lock()
+	bWait.pipeline.inFlight = bWait.pipeline.maxInFlight
+	bWait.pipeline.activeKeys["t\x00shared"] = 1
+	bWait.pipeline.mu.Unlock()
+
+	slot := newBatchSlot(1)
+	slot.add(kafka.Message{Topic: "t", Key: []byte("shared")}, 16, time.Now())
+	doneWait := make(chan bool, 1)
+	go func() {
+		doneWait <- bWait.pipeline.submit(bWait, slot, nil, nil, false)
+	}()
+	for range 5 {
+		time.Sleep(5 * time.Millisecond)
+		bWait.pipeline.wake()
+	}
+	bWait.pipeline.mu.Lock()
+	bWait.pipeline.inFlight = 0
+	delete(bWait.pipeline.activeKeys, "t\x00shared")
+	bWait.pipeline.cond.Broadcast()
+	bWait.pipeline.mu.Unlock()
+	if !<-doneWait {
+		t.Fatal("expected blocked submit to succeed once slot and key cleared")
+	}
+	bWait.Drain()
+	if got := bWait.pipeline.slotWaitTotal.Load(); got != 1 {
+		t.Fatalf("expected slotWaitTotal=1 despite repeated broadcasts, got %d", got)
+	}
+	if got := bWait.pipeline.keyConflictWaitTotal.Load(); got != 1 {
+		t.Fatalf("expected keyConflictWaitTotal=1 despite repeated broadcasts, got %d", got)
+	}
+	bWait.Close()
 }

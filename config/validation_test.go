@@ -223,6 +223,41 @@ func TestConnectorValidate(t *testing.T) {
 			mutate:  func(c *Connector) { c.Kafka.RejectionLog.Topic = "dlq\n" },
 			wantSub: "rejectionLog.topic",
 		},
+		{
+			name:    "rejectionLog topic whitespace only",
+			mutate:  func(c *Connector) { c.Kafka.RejectionLog.Topic = "   " },
+			wantSub: "rejectionLog.topic",
+		},
+		{
+			name:    "rejectionLog topic padded whitespace",
+			mutate:  func(c *Connector) { c.Kafka.RejectionLog.Topic = " dlq " },
+			wantSub: "rejectionLog.topic",
+		},
+		{
+			name:    "metadata topic padded whitespace",
+			mutate:  func(c *Connector) { c.Kafka.MetadataTopics = []string{" orders "} },
+			wantSub: "metadataTopics",
+		},
+		{
+			name:    "mapping topic padded whitespace",
+			mutate:  func(c *Connector) { c.Kafka.CollectionTopicMapping = map[string]string{"_default": " orders"} },
+			wantSub: "collectionTopicMapping",
+		},
+		{
+			name:    "broker with URL scheme",
+			mutate:  func(c *Connector) { c.Kafka.Brokers = []string{"kafka://broker:9092"} },
+			wantSub: "brokers",
+		},
+		{
+			name:    "broker with embedded credentials",
+			mutate:  func(c *Connector) { c.Kafka.Brokers = []string{"user:secret@broker:9092"} },
+			wantSub: "brokers",
+		},
+		{
+			name:    "broker with whitespace",
+			mutate:  func(c *Connector) { c.Kafka.Brokers = []string{"broker 1:9092"} },
+			wantSub: "brokers",
+		},
 	}
 
 	for _, tc := range tests {

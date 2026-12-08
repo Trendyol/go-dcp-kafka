@@ -88,8 +88,18 @@ func TestConnectMetadataSaveLoadClearAndIsolation(t *testing.T) {
 	// OTHER buckets, odd-length keys, malformed keys/values, and tombstones.
 	keyVB0, _ := cm.marshalKey(0)
 	keyVB2, _ := cm.marshalKey(2)
-	valVB0, _ := json.Marshal(valueElement{VBUuid: 10, BySeqNo: 50, SnapshotStartSeqNo: 40, SnapshotEndSeqNo: 60})
-	valVB2, _ := json.Marshal(valueElement{VBUuid: 20, BySeqNo: 75, SnapshotStartSeqNo: 70, SnapshotEndSeqNo: 80})
+	valVB0, _ := json.Marshal(valueElement{
+		VBUuid:             uint64Ptr(10),
+		BySeqNo:            uint64Ptr(50),
+		SnapshotStartSeqNo: uint64Ptr(40),
+		SnapshotEndSeqNo:   uint64Ptr(60),
+	})
+	valVB2, _ := json.Marshal(valueElement{
+		VBUuid:             uint64Ptr(20),
+		BySeqNo:            uint64Ptr(75),
+		SnapshotStartSeqNo: uint64Ptr(70),
+		SnapshotEndSeqNo:   uint64Ptr(80),
+	})
 
 	msgs := []kafka.Message{
 		{Offset: 0, Key: keyVB0, Value: valVB0},
@@ -264,6 +274,85 @@ func TestConnectMetadataLoadEdgeCasesAndNilWriter(t *testing.T) {
 	recordCheckpointEntry(loaded, 0, kafka.Message{Partition: 2, Offset: 1, Time: tNew}, sampleCheckpoint(30, 1, "u"), false)
 	if loaded[0].doc.Checkpoint.SeqNo != 30 {
 		t.Fatalf("expected higher partition to win equal timestamp tie, got seq=%d", loaded[0].doc.Checkpoint.SeqNo)
+	}
+}
+
+type fakeFetcherClient struct {
+	fakeMetadataClient
+	fetchCalled atomic.Int32
+	fetched     map[int][]kafka.Message
+}
+
+func (f *fakeFetcherClient) FetchPartitionMessages(
+	_ context.Context,
+	_ string,
+	partition int,
+	_ int64,
+	_ int64,
+	emit func(kafka.Message) bool,
+) error {
+	f.fetchCalled.Add(1)
+	for _, m := range f.fetched[partition] {
+		if !emit(m) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func TestConnectMetadataValidationCorruptedAndFetcherPath(t *testing.T) {
+	cl := &fakeMetadataClient{}
+	if _, err := NewConnectMetadataWithConfig(cl, nil, "  ", "b"); err == nil {
+		t.Fatal("expected error for empty groupName")
+	}
+	if _, err := NewConnectMetadataWithConfig(cl, nil, "g", "  "); err == nil {
+		t.Fatal("expected error for empty bucketName")
+	}
+	clNonCompact := &fakeMetadataClient{compactedErr: errors.New("not compacted")}
+	if _, err := NewConnectMetadataWithConfig(clNonCompact, nil, "g", "b"); err == nil {
+		t.Fatal("expected error for non-compacted connect metadata topic")
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic from NewConnectMetadata(nil, ...)")
+			}
+		}()
+		_ = NewConnectMetadata(nil, "g", "b")
+	}()
+
+	// Empty JSON object or missing required fields must be flagged Corrupted=true (not valid SeqNo=0).
+	cm := &connectMetadata{topic: "connect-offsets", groupName: "g", bucketName: "b"}
+	k0, _ := cm.marshalKey(0)
+	k1, _ := cm.marshalKey(1)
+	fc := &fakeFetcherClient{
+		fakeMetadataClient: fakeMetadataClient{
+			partitions: []int{0},
+			endOffsets: []kafka.PartitionOffsets{{Partition: 0, FirstOffset: 0, LastOffset: 2}},
+		},
+		fetched: map[int][]kafka.Message{
+			0: {
+				{Partition: 0, Offset: 0, Key: k0, Value: []byte(`{}`)},
+				{Partition: 0, Offset: 1, Key: k1, Value: []byte(`{"vbuuid":1,"bySeqno":5}`)},
+			},
+		},
+	}
+	cm.kafkaClient = fc
+	st, exist, err := cm.Load([]uint16{0, 1}, "uuid")
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if fc.fetchCalled.Load() != 1 {
+		t.Fatalf("expected partitionFetcher path used once, got %d", fc.fetchCalled.Load())
+	}
+	if exist {
+		t.Fatal("expected exist=false when only partial/empty connect records exist")
+	}
+	for _, vb := range []uint16{0, 1} {
+		doc, _ := st.Load(vb)
+		if !doc.Corrupted {
+			t.Fatalf("expected vb %d marked Corrupted=true, got %+v", vb, doc)
+		}
 	}
 }
 

@@ -72,9 +72,22 @@ func TestCollectorPedanticRegistrationAndNames(t *testing.T) {
 		"cbgo_kafka_connector_pipeline_key_conflict_wait_total",
 		"cbgo_kafka_connector_checkpoint_commit_total",
 		"cbgo_kafka_connector_rejection_log_total",
+		"cbgo_kafka_connector_rejection_log_truncated_total",
 	} {
 		if !found[name] {
 			t.Fatalf("expected metric %q in gathered families: %v", name, found)
+		}
+	}
+	for _, mf := range mfs {
+		if mf.GetName() != "cbgo_kafka_connector_rejection_log_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "result" && lp.GetValue() == "truncated" {
+					t.Fatal("rejection_log_total must not emit result=\"truncated\" label")
+				}
+			}
 		}
 	}
 }

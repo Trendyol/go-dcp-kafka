@@ -84,6 +84,8 @@ type connector struct {
 	drainTimerStopped    bool
 	closeOnce            sync.Once
 	shuttingDown         atomic.Bool
+	explicitClose        atomic.Bool
+	drainTimedOut        atomic.Bool
 	started              bool
 	closing              bool
 }
@@ -151,6 +153,9 @@ func (c *connector) Start() {
 		if startReturned && fatal != nil {
 			panic(fatal)
 		}
+		if startReturned && c.isFiniteMode() && !c.explicitClose.Load() && c.drainTimedOut.Load() {
+			panic(errors.New("finite mode shutdown drain timed out before final Kafka batches completed"))
+		}
 	}()
 	c.dcp.Start()
 	startReturned = true
@@ -169,14 +174,24 @@ func (c *connector) closeAuxResources() {
 	}
 }
 
+func (c *connector) isFiniteMode() bool {
+	return c != nil && c.config != nil && c.config.Dcp.Dcp.Mode == dcpConfig.DcpModeFinite
+}
+
 func (c *connector) armShutdownDrainTimer() {
 	c.drainTimerOnce.Do(func() {
 		drainTimeout := c.shutdownDrainTimeout
 		if drainTimeout <= 0 {
 			drainTimeout = defaultConnectorShutdownDrainTimeout
 		}
+		if c.isFiniteMode() && !c.explicitClose.Load() &&
+			(c.shutdownDrainTimeout <= 0 || c.shutdownDrainTimeout == defaultConnectorShutdownDrainTimeout) &&
+			c.config.Kafka.WriteTimeout > 0 {
+			drainTimeout = max(drainTimeout, c.config.Kafka.WriteTimeout+5*time.Second)
+		}
 		// Bound shutdown even when Kafka is unreachable and ProducerMaxAttempts is math.MaxInt.
 		timer := time.AfterFunc(drainTimeout, func() {
+			c.drainTimedOut.Store(true)
 			c.producer.Cancel()
 			if closer, ok := c.kafkaClient.(io.Closer); ok {
 				_ = closer.Close()
@@ -230,6 +245,7 @@ func (c *connector) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		c.explicitClose.Store(true)
 		if c.producer.ProducerBatch != nil {
 			c.producer.ProducerBatch.MarkExplicitClose()
 		}
@@ -335,28 +351,32 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, []sKafka.Me
 	return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped)
 }
 
+func addDCPEventKind(kind models.BatchEventKind, mutations, deletions, expirations *uint64) {
+	switch kind {
+	case models.BatchEventMutation:
+		*mutations++
+	case models.BatchEventDeletion:
+		*deletions++
+	case models.BatchEventExpiration:
+		*expirations++
+	}
+}
+
 func countDCPEventKinds(items []models.BatchItem) (mutations, deletions, expirations uint64) {
 	for i := range items {
-		switch items[i].Kind {
-		case models.BatchEventMutation:
-			mutations++
-		case models.BatchEventDeletion:
-			deletions++
-		case models.BatchEventExpiration:
-			expirations++
-		}
+		addDCPEventKind(items[i].Kind, &mutations, &deletions, &expirations)
 	}
 	return mutations, deletions, expirations
 }
 
 func (c *connector) handleBatch(batch *models.Batch) error {
-	if batch == nil || len(batch.Items) == 0 {
+	if batch == nil || len(batch.Items) == 0 || c.producer.IsClosed() {
 		return nil
 	}
 	origItems := batch.Items
-	mutations, deletions, expirations := countDCPEventKinds(origItems)
-	var skipped uint64
+	var mutations, deletions, expirations, skipped uint64
 	if c.batchMapper != nil {
+		mutations, deletions, expirations = countDCPEventKinds(origItems)
 		listenerTrace, shouldFinish := c.startListenerTrace()
 		if shouldFinish {
 			defer listenerTrace.Finish()
@@ -368,8 +388,18 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 			Bytes: batch.Bytes,
 		}
 		mapStart := time.Now()
+		var mapDur time.Duration
+		mapRecorded := false
+		defer func() {
+			if !mapRecorded {
+				mapDur = time.Since(mapStart)
+			}
+			c.producer.RecordMapperDuration(mapDur)
+			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+		}()
 		mapped := c.batchMapper(view)
-		c.producer.RecordMapperDuration(time.Since(mapStart))
+		mapDur = time.Since(mapStart)
+		mapRecorded = true
 		if len(mapped) > len(origItems) {
 			logger.Log.Warn(
 				"batch mapper returned more entries than batch items; ignoring trailing entries",
@@ -377,9 +407,6 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 				"items", len(origItems),
 			)
 		}
-		defer func() {
-			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
-		}()
 		c.producer.ProcessBatch(
 			len(origItems),
 			func(i int) (time.Time, []sKafka.Message) {
@@ -397,15 +424,21 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 	}
 
 	var mapDur time.Duration
+	var mappedCount uint64
 	defer func() {
-		c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
-		c.producer.RecordMapperDuration(mapDur)
+		if mappedCount > 0 {
+			c.producer.RecordDCPEvents(mutations, deletions, expirations, skipped)
+			c.producer.RecordMapperDuration(mapDur)
+		}
 	}()
 	c.producer.ProcessBatch(
 		len(origItems),
 		func(i int) (time.Time, []sKafka.Message) {
+			item := &origItems[i]
+			mappedCount++
+			addDCPEventKind(item.Kind, &mutations, &deletions, &expirations)
 			start := time.Now()
-			evTime, msgs := c.mapBatchItem(&origItems[i])
+			evTime, msgs := c.mapBatchItem(item)
 			mapDur += time.Since(start)
 			if len(msgs) == 0 {
 				skipped++
@@ -587,9 +620,11 @@ func configureMetadata(
 		dcpClient.SetMetadata(custom)
 		return nil, nil
 	case metadataType == MetadataTypeKafka:
-		kafkaMd, err := metadata.NewKafkaMetadataWithError(kafkaClient, metadataConfig, dcpCfg.Dcp.Group.Name)
+		kafkaMd, err := metadata.NewKafkaMetadataWithOptions(
+			kafkaClient, metadataConfig, dcpCfg.Dcp.Group.Name, dcpCfg.Metadata.ReadOnly,
+		)
 		if err != nil {
-			return nil, fmt.Errorf("kafka metadata: %w", err)
+			return nil, fmt.Errorf("kafka metadata: %s", config.SanitizeURLCredentialsInText(err.Error()))
 		}
 		dcpClient.SetMetadata(kafkaMd)
 		closer, _ := kafkaMd.(io.Closer)
@@ -599,7 +634,7 @@ func configureMetadata(
 			kafkaClient, metadataConfig, dcpCfg.Dcp.Group.Name, dcpCfg.BucketName,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("connect metadata: %w", err)
+			return nil, fmt.Errorf("connect metadata: %s", config.SanitizeURLCredentialsInText(err.Error()))
 		}
 		dcpClient.SetMetadata(connectMd)
 		closer, _ := connectMd.(io.Closer)
@@ -818,11 +853,13 @@ func (c *ConnectorBuilder) SetSinkResponseHandler(sinkResponseHandler kafka.Sink
 
 func (c *ConnectorBuilder) SetMetadata(md md.Metadata) *ConnectorBuilder {
 	c.md = md
+	c.mdFunc = nil
 	return c
 }
 
 func (c *ConnectorBuilder) SetMetadataFunc(mdFunc func(client dcpCouchbase.Client) md.Metadata) *ConnectorBuilder {
 	c.mdFunc = mdFunc
+	c.md = nil
 	return c
 }
 

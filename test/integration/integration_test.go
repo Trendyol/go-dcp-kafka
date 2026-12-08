@@ -117,6 +117,7 @@ func TestTravelSampleAndMetrics(t *testing.T) {
 		"cbgo_kafka_connector_pipeline_key_conflict_wait_total",
 		"cbgo_kafka_connector_checkpoint_commit_total",
 		"cbgo_kafka_connector_rejection_log_total",
+		"cbgo_kafka_connector_rejection_log_truncated_total",
 		"cbgo_kafka_connector_message_total",
 		"cbgo_kafka_connector_message_bytes_total",
 		defaultMetricName,

@@ -31,6 +31,17 @@ type topicMessageReader interface {
 
 type readerFactory func(topic string, partition int, startOffset int64) topicMessageReader
 
+type partitionFetcher interface {
+	FetchPartitionMessages(
+		ctx context.Context,
+		topic string,
+		partition int,
+		startOffset int64,
+		lastOffset int64,
+		emit func(kafka.Message) bool,
+	) error
+}
+
 type loadedCheckpointEntry struct {
 	doc       *models.CheckpointDocument
 	timestamp time.Time
@@ -39,17 +50,20 @@ type loadedCheckpointEntry struct {
 	tombstone bool
 }
 
-func newKeyAffineWriter(kafkaClient gKafka.Client) topicMessageWriter {
+func newKeyAffineWriter(kafkaClient gKafka.Client, balancer kafka.Balancer) topicMessageWriter {
 	w := kafkaClient.Producer(nil)
 	if w == nil {
 		return nil
 	}
-	// Compacted checkpoint topics rely on key-affine partitioning so updates and
-	// tombstone deletes for a vBucket land in the same partition.
-	switch w.Balancer.(type) {
-	case nil, *kafka.RoundRobin, *kafka.LeastBytes:
-		w.Balancer = &kafka.Hash{}
+	// Compacted checkpoint topics always pin a deterministic key-affine balancer
+	// independent of data-plane kafka.balancer, forbid implicit topic auto-creation,
+	// and require ISR durability so updates and tombstones stay consistent.
+	if balancer == nil {
+		balancer = &kafka.Hash{}
 	}
+	w.Balancer = balancer
+	w.AllowAutoTopicCreation = false
+	w.RequiredAcks = kafka.RequireAll
 	return w
 }
 
@@ -191,10 +205,33 @@ func readPartitionMessages(
 	}
 }
 
+func fetchPartitionMessages(
+	ctx context.Context,
+	fetcher partitionFetcher,
+	topic string,
+	partition int,
+	startOffset int64,
+	lastOffset int64,
+	ch chan<- kafka.Message,
+	recordErr func(error),
+) {
+	fErr := fetcher.FetchPartitionMessages(ctx, topic, partition, startOffset, lastOffset, func(m kafka.Message) bool {
+		select {
+		case ch <- m:
+		case <-ctx.Done():
+			return false
+		}
+		return m.Offset+1 < lastOffset
+	})
+	if fErr != nil && ctx.Err() == nil {
+		recordErr(fmt.Errorf("read metadata topic=%s partition=%d: %w", topic, partition, fErr))
+	}
+}
+
 func readTopicMessages(
 	ctx context.Context,
 	kafkaClient gKafka.Client,
-	newReader readerFactory,
+	customReader readerFactory,
 	topic string,
 	handle func(kafka.Message),
 ) error {
@@ -226,6 +263,9 @@ func readTopicMessages(
 		errMu.Unlock()
 	}
 
+	fetcher, hasFetcher := kafkaClient.(partitionFetcher)
+	useFetcher := customReader == nil && hasFetcher
+
 	for _, endOffset := range endOffsets {
 		if endOffset.Error != nil {
 			cancelRead()
@@ -236,7 +276,20 @@ func readTopicMessages(
 		if !nonEmpty {
 			continue
 		}
-		reader := newReader(topic, endOffset.Partition, startOffset)
+		if useFetcher {
+			wg.Add(1)
+			go func(part int, start, last int64) {
+				defer wg.Done()
+				fetchPartitionMessages(readCtx, fetcher, topic, part, start, last, ch, recordErr)
+			}(endOffset.Partition, startOffset, endOffset.LastOffset)
+			continue
+		}
+		var reader topicMessageReader
+		if customReader != nil {
+			reader = customReader(topic, endOffset.Partition, startOffset)
+		} else {
+			reader = kafkaClient.Consumer(topic, endOffset.Partition, startOffset)
+		}
 		wg.Add(1)
 		go func(r topicMessageReader, part int, last int64) {
 			defer wg.Done()

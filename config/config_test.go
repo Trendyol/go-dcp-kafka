@@ -335,6 +335,8 @@ func TestSanitizeURLCredentialsInText(t *testing.T) {
 		{name: "comma query param secret", in: "get https://host/api?fields=a,b&token=tok123 done", mustNot: "tok123", mustRemain: "fields=a,b"},
 		{name: "balanced paren url secret", in: "get https://host/item(1)?token=tok456 done", mustNot: "tok456", mustRemain: "item(1)"},
 		{name: "bare separator", in: "weird ://not-a-url here", mustRemain: "://not-a-url"},
+		{name: "password with closing bracket", in: "dial [https://user:sec]ret@host:9092/p]", mustNot: "sec]ret", mustRemain: "host:9092/p"},
+		{name: "password with closing brace", in: `{"err":"https://user:sec}ret@host:9092/p"}`, mustNot: "sec}ret", mustRemain: "host:9092/p"},
 	}
 
 	for _, tc := range tests {

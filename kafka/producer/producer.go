@@ -7,6 +7,7 @@ import (
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
+	dcpConfig "github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
 )
@@ -39,18 +40,31 @@ func NewProducer(kafkaClient gKafka.Client,
 	}
 
 	writer := kafkaClient.Producer(completionHandler)
+	var handlerWriter *kafka.Writer
 
 	if sinkResponseHandler != nil {
+		// Give SinkResponseHandler its own writer (without the main completionHandler
+		// and with BatchSize=1) so concurrent OnError calls cannot coalesce oversized
+		// dead-letter payloads or contend with the exclusive slot-0 batch writer.
+		handlerWriter = kafkaClient.Producer(nil)
+		if handlerWriter != nil {
+			handlerWriter.BatchSize = 1
+		}
 		succeeded := false
 		defer func() {
-			if !succeeded && writer != nil {
-				_ = writer.Close()
+			if !succeeded {
+				if handlerWriter != nil {
+					_ = handlerWriter.Close()
+				}
+				if writer != nil {
+					_ = writer.Close()
+				}
 			}
 		}()
 		sinkResponseHandler.OnInit(&gKafka.SinkResponseHandlerInitContext{
 			Config:      cfg.Kafka.Clone(),
 			KafkaClient: kafkaClient,
-			Writer:      writer,
+			Writer:      handlerWriter,
 		})
 		succeeded = true
 	}
@@ -70,6 +84,11 @@ func NewProducer(kafkaClient gKafka.Client,
 		dcpCheckpointCommit,
 		sinkResponseHandler,
 	)
+	batch.handlerWriter = handlerWriter
+	batch.finiteMode = cfg.Dcp.Dcp.Mode == dcpConfig.DcpModeFinite
+	if dc, ok := kafkaClient.(interface{ CancelDial() }); ok {
+		batch.cancelDial = dc.CancelDial
+	}
 	if batch.concurrentRequest > 1 {
 		batch.writerFactory = func() *kafka.Writer {
 			return kafkaClient.Producer(completionHandler)

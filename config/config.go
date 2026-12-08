@@ -422,7 +422,7 @@ func validateBrokers(brokers []string) error {
 			return fmt.Errorf("kafka.brokers[%d]: contains control character", i)
 		}
 		trimmed := strings.TrimSpace(b)
-		if trimmed == "" || trimmed != b || strings.ContainsAny(b, " \t") {
+		if trimmed == "" || trimmed != b || strings.ContainsAny(b, " \t@") || strings.Contains(b, "://") {
 			return fmt.Errorf("kafka.brokers[%d]: invalid broker address %q", i, config.SanitizeURLCredentials(b))
 		}
 	}
@@ -522,7 +522,8 @@ func validateTopicAndIdentifierConfig(k *Kafka) error {
 		return errors.New("kafka.clientID: must be valid UTF-8 without control characters")
 	}
 	for i, topic := range k.MetadataTopics {
-		if !utf8.ValidString(topic) || HasControlChar(topic) || strings.TrimSpace(topic) == "" {
+		trimmed := strings.TrimSpace(topic)
+		if !utf8.ValidString(topic) || HasControlChar(topic) || trimmed == "" || trimmed != topic {
 			return fmt.Errorf("kafka.metadataTopics[%d]: invalid topic name %q", i, topic)
 		}
 	}
@@ -530,16 +531,21 @@ func validateTopicAndIdentifierConfig(k *Kafka) error {
 		if !utf8.ValidString(col) || !utf8.ValidString(topic) {
 			return errors.New("kafka.collectionTopicMapping: keys and values must be valid UTF-8")
 		}
-		if col == "" || strings.TrimSpace(topic) == "" {
-			return errors.New("kafka.collectionTopicMapping: keys and values must be non-empty")
+		trimmed := strings.TrimSpace(topic)
+		if col == "" || trimmed == "" || trimmed != topic {
+			return errors.New("kafka.collectionTopicMapping: keys and values must be non-empty without surrounding whitespace")
 		}
 		if HasControlChar(topic) {
 			return fmt.Errorf("kafka.collectionTopicMapping: topic name for %q contains control character", col)
 		}
 	}
 	if k.RejectionLog.Topic != "" {
-		if !utf8.ValidString(k.RejectionLog.Topic) || HasControlChar(k.RejectionLog.Topic) {
-			return errors.New("kafka.rejectionLog.topic: must be valid UTF-8 without control characters")
+		trimmed := strings.TrimSpace(k.RejectionLog.Topic)
+		if !utf8.ValidString(k.RejectionLog.Topic) || HasControlChar(k.RejectionLog.Topic) ||
+			trimmed == "" || trimmed != k.RejectionLog.Topic {
+			return errors.New(
+				"kafka.rejectionLog.topic: must be valid non-whitespace UTF-8 without surrounding whitespace or control characters",
+			)
 		}
 	}
 	return nil
@@ -599,7 +605,7 @@ func isHardURLStopByte(c byte) bool {
 		return true
 	}
 	switch c {
-	case '"', '`', '<', '>', '|', '}':
+	case '"', '`', '<', '>', '|':
 		return true
 	default:
 		return false
@@ -608,7 +614,7 @@ func isHardURLStopByte(c byte) bool {
 
 func isSoftURLStopByte(c byte) bool {
 	switch c {
-	case ',', '\'', ')':
+	case ',', '\'', ')', ']', '}':
 		return true
 	default:
 		return false
@@ -688,6 +694,12 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 					end++
 					continue
 				}
+				// Allow balanced brackets inside IPv6 literals or queries; stop after authority when unmatched.
+				if c == ']' && bracketDepth > 0 {
+					bracketDepth--
+					end++
+					continue
+				}
 				break
 			}
 		}
@@ -696,11 +708,6 @@ func findURLTokenBounds(text string, minStart, sep int) (start, tokenEnd, end in
 			parenDepth++
 		case '[':
 			bracketDepth++
-		case ']':
-			if bracketDepth == 0 {
-				return start, trimURLTokenEnd(text, sep+3, end), end, true
-			}
-			bracketDepth--
 		}
 		end++
 	}

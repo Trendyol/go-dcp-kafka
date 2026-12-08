@@ -170,7 +170,19 @@ func TestScramPasswordNotLeakedOnSASLprepErrorAndEnvExpandCAPath(t *testing.T) {
 		RootCAPath: "$TEST_CA_DIR/ca.pem",
 	})
 	if err != nil || tc.config.RootCAs == nil {
-		t.Fatalf("expected os.ExpandEnv on RootCAPath to succeed, got err=%v", err)
+		t.Fatalf("expected strict env expansion on RootCAPath to succeed, got err=%v", err)
+	}
+
+	if _, err := newTLSContentFromConfig(config.Kafka{
+		RootCAPath: "${GO_DCP_KAFKA_UNSET_CA_DIR}/ca.pem",
+	}); err == nil || !strings.Contains(err.Error(), "is not set") {
+		t.Fatalf("expected unset env var error for RootCAPath, got %v", err)
+	}
+	if _, err := newTLSContentFromConfig(config.Kafka{
+		RootCA:      string(rootPEM),
+		InterCAPath: "$GO_DCP_KAFKA_UNSET_INTER_DIR/inter.pem",
+	}); err == nil || !strings.Contains(err.Error(), "is not set") {
+		t.Fatalf("expected unset env var error for InterCAPath, got %v", err)
 	}
 
 	const secretWithNewline = "TOPSECRET_PASS_999\n"

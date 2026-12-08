@@ -516,8 +516,9 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 	}
 	b.Close()
 
-	// WriteTimeout in non-explicit shutdown (e.g. finite mode MarkShuttingDown) must still latch as fatal.
+	// WriteTimeout in finite mode non-explicit shutdown must still latch as fatal.
 	bTimeout := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bTimeout.finiteMode = true
 	bTimeout.writerOverride = &fakeMessageWriter{
 		writeFn: func(_ context.Context, _ []kafka.Message) error {
 			return context.DeadlineExceeded
@@ -528,9 +529,21 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 		return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k")}}
 	}, nil, nil)
 	if bTimeout.TakeFatalErr() == nil {
-		t.Fatal("expected DeadlineExceeded latched as fatal when not explicitly closed or canceled")
+		t.Fatal("expected DeadlineExceeded latched as fatal in finite mode when not explicitly closed")
 	}
 	bTimeout.Close()
+
+	// Non-finite shutdown (e.g. SIGTERM) treats DeadlineExceeded and all-shutdown WriteErrors as cancellation,
+	// while mixed WriteErrors containing a real broker error remain fatal.
+	bSigterm := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bSigterm.MarkShuttingDown()
+	if !bSigterm.isShutdownCancellation(kafka.WriteErrors{nil, context.DeadlineExceeded, context.Canceled}) {
+		t.Fatal("expected all-shutdown kafka.WriteErrors treated as cancellation")
+	}
+	if bSigterm.isShutdownCancellation(kafka.WriteErrors{context.DeadlineExceeded, errors.New("broker auth failed")}) {
+		t.Fatal("expected mixed kafka.WriteErrors NOT treated as cancellation")
+	}
+	bSigterm.Close()
 
 	// Latched syncFatal re-panics on subsequent processBatchSync once stopping is cleared.
 	bRebal := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
@@ -1066,4 +1079,121 @@ func TestAcquireWriterExclusivePoolAndClose(t *testing.T) {
 		t.Fatalf("expected nil writer after closeWriter")
 	}
 	b.Close()
+}
+
+type fakeHandlerInitClient struct {
+	gKafka.Client
+	canceled atomic.Bool
+}
+
+func (*fakeHandlerInitClient) Producer(_ func(messages []kafka.Message, err error)) *kafka.Writer {
+	return &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1"), BatchSize: 500}
+}
+
+func (f *fakeHandlerInitClient) CancelDial() {
+	f.canceled.Store(true)
+}
+
+type captureInitHandler struct {
+	writer *kafka.Writer
+}
+
+func (h *captureInitHandler) OnInit(ctx *gKafka.SinkResponseHandlerInitContext) {
+	h.writer = ctx.Writer
+}
+func (*captureInitHandler) OnSuccess(*gKafka.SinkResponseHandlerContext) {}
+func (*captureInitHandler) OnError(*gKafka.SinkResponseHandlerContext)   {}
+
+func TestDedicatedHandlerWriterCancelDialSplitOrderingAndPartialStats(t *testing.T) {
+	cfg := &config.Connector{Kafka: config.Kafka{Brokers: []string{"127.0.0.1:1"}}}
+	cfg.ApplyDefaults()
+	fc := &fakeHandlerInitClient{}
+	handler := &captureInitHandler{}
+	p, err := NewProducer(fc, cfg, nil, handler, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handler.writer == nil || handler.writer == p.ProducerBatch.Writer || handler.writer.BatchSize != 1 {
+		t.Fatalf("expected dedicated handler writer with BatchSize=1, got %v (same=%v)", handler.writer, handler.writer == p.ProducerBatch.Writer)
+	}
+	p.Cancel()
+	if !fc.canceled.Load() {
+		t.Fatal("expected Cancel to invoke CancelDial on kafka client")
+	}
+	_ = p.Close()
+
+	// trySplitWriteErrors must refuse splitting when a later record for the same (topic, key) succeeded.
+	b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	msgs := []kafka.Message{
+		{Topic: "orders", Key: []byte("k1"), Value: []byte("old")},
+		{Topic: "orders", Key: []byte("k2"), Value: []byte("other")},
+		{Topic: "orders", Key: []byte("k1"), Value: []byte("new")},
+	}
+	wErrs := kafka.WriteErrors{kafka.MessageSizeTooLarge, kafka.MessageSizeTooLarge, nil}
+	if _, handled := b.trySplitWriteErrors(context.Background(), msgs, wErrs); handled {
+		t.Fatal("expected trySplitWriteErrors to refuse splitting stale key before newer succeeded key")
+	}
+
+	// Partial WriteErrors without sinkResponseHandler tallies succeeded and failed records separately.
+	b.writerOverride = &fakeMessageWriter{
+		writeFn: func(_ context.Context, _ []kafka.Message) error {
+			return kafka.WriteErrors{nil, errors.New("boom")}
+		},
+	}
+	func() {
+		defer func() { _ = recover() }()
+		b.executeMessages([]kafka.Message{
+			{Topic: "orders", Key: []byte("a")},
+			{Topic: "orders", Key: []byte("b")},
+		}, 0, time.Time{})
+	}()
+	snap := b.SnapshotMetrics()
+	var okCnt, errCnt int64
+	for _, m := range snap.Messages {
+		if m.Topic == "orders" && m.Result == "success" {
+			okCnt = m.Count
+		}
+		if m.Topic == "orders" && m.Result == "error" {
+			errCnt = m.Count
+		}
+	}
+	if okCnt != 1 || errCnt != 1 {
+		t.Fatalf("expected partial WriteErrors ok=1 err=1, got ok=%d err=%d", okCnt, errCnt)
+	}
+	b.Close()
+
+	// rotateFullSlot panic during submit must NOT double-recycle the same *batchSlot.
+	bp := newBatch(time.Second, 0, nil, 1, 1024, 2, nil, nil)
+	bp.pipeline.mu.Lock()
+	bp.pipeline.fatalErr = errors.New("prior async fatal")
+	bp.pipeline.mu.Unlock()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic from preexisting fatalErr during slot rotation")
+			}
+		}()
+		bp.pipeline.mu.Lock()
+		bp.pipeline.fatalErr = nil
+		bp.pipeline.mu.Unlock()
+		bp.ProcessBatch(2, func(i int) (time.Time, []kafka.Message) {
+			if i == 1 {
+				bp.pipeline.mu.Lock()
+				bp.pipeline.fatalErr = errors.New("async fatal before rotate")
+				bp.pipeline.mu.Unlock()
+			}
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k-%d", i))}}
+		}, nil, nil)
+	}()
+	bp.pipeline.mu.Lock()
+	seen := make(map[*batchSlot]bool, len(bp.pipeline.freeSlots))
+	for _, s := range bp.pipeline.freeSlots {
+		if seen[s] {
+			bp.pipeline.mu.Unlock()
+			t.Fatal("detected duplicate *batchSlot in freeSlots after rotateFullSlot panic")
+		}
+		seen[s] = true
+	}
+	bp.pipeline.mu.Unlock()
+	bp.Close()
 }

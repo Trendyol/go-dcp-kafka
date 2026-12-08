@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -264,5 +265,73 @@ func TestRejectionLogMarshaledPayloadBoundedUnderJSONEscaping(t *testing.T) {
 	var nilHandler *RejectionLogSinkResponseHandler
 	if a, b, c := nilHandler.SnapshotRejectionMetrics(); a != 0 || b != 0 || c != 0 {
 		t.Fatalf("expected zero metrics from nil handler, got %d/%d/%d", a, b, c)
+	}
+}
+
+func TestRejectionLogBoundsOversizedKeyHeadersAndShutdownSentinel(t *testing.T) {
+	fw := &fakeRejectionWriter{}
+	h := &RejectionLogSinkResponseHandler{
+		Topic: "dlq",
+		Config: config.Kafka{
+			RejectionLog: config.RejectionLog{Topic: "dlq", IncludeValue: true},
+		},
+		writerOverride: fw,
+	}
+
+	hugeHeaders := make([]kafka.Header, 0, 16)
+	for range 16 {
+		hugeHeaders = append(hugeHeaders, kafka.Header{
+			Key:   "x-big",
+			Value: bytes.Repeat([]byte("h"), 16*1024),
+		})
+	}
+	h.OnError(&SinkResponseHandlerContext{
+		Context: context.Background(),
+		Message: &message.KafkaMessage{
+			Topic:   "orders",
+			Key:     bytes.Repeat([]byte("k"), 64*1024),
+			Value:   bytes.Repeat([]byte("v"), 512*1024),
+			Headers: hugeHeaders,
+		},
+		Err: errors.New(strings.Repeat("e", 64*1024)),
+	})
+	if len(fw.msgs) != 1 {
+		t.Fatalf("expected 1 DLQ message, got %d", len(fw.msgs))
+	}
+	msg := fw.msgs[0]
+	headerBytes := 0
+	for _, hdr := range msg.Headers {
+		headerBytes += rejectionHeaderWireSize(hdr)
+	}
+	est := estimateRejectionRecordBytes(len(msg.Key), len(msg.Value), len(msg.Headers), headerBytes)
+	if est > maxRejectionLogRecordBytes {
+		t.Fatalf("expected bounded DLQ record <= %d bytes, got %d", maxRejectionLogRecordBytes, est)
+	}
+	okCnt, errCnt, truncCnt := h.SnapshotRejectionMetrics()
+	if okCnt != 1 || errCnt != 0 || truncCnt != 1 {
+		t.Fatalf("expected ok=1 err=0 trunc=1, got %d/%d/%d", okCnt, errCnt, truncCnt)
+	}
+
+	// Canceled parent context with kafka.WriteErrors preserves %w sentinel without bumping errorTotal.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fw.err = kafka.WriteErrors{context.DeadlineExceeded}
+	func() {
+		defer func() {
+			r := recover()
+			err, ok := r.(error)
+			if !ok || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected panic wrapping context.DeadlineExceeded, got %T %v", r, r)
+			}
+		}()
+		h.OnError(&SinkResponseHandlerContext{
+			Context: canceledCtx,
+			Message: &message.KafkaMessage{Topic: "orders", Key: []byte("k")},
+			Err:     errors.New("write failed"),
+		})
+	}()
+	_, errCntAfter, _ := h.SnapshotRejectionMetrics()
+	if errCntAfter != 0 {
+		t.Fatalf("expected errorTotal unchanged on canceled parent ctx, got %d", errCntAfter)
 	}
 }

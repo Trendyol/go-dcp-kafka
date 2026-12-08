@@ -6,17 +6,21 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
+	dcpConfig "github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/protocol"
 	"github.com/segmentio/kafka-go/protocol/createtopics"
 	"github.com/segmentio/kafka-go/protocol/describeconfigs"
+	fetchAPI "github.com/segmentio/kafka-go/protocol/fetch"
 	"github.com/segmentio/kafka-go/protocol/listoffsets"
 	"github.com/segmentio/kafka-go/protocol/metadata"
 )
@@ -435,5 +439,180 @@ func TestGetEndOffsetsRetriesTransientLeaderErrors(t *testing.T) {
 	defer gotDeadCancel()
 	if gotDead, _ := gotDeadCtx.Deadline(); !gotDead.Equal(wantDead) {
 		t.Fatalf("expected adminContext to preserve caller deadline")
+	}
+}
+
+func TestBuildEffectiveMetadataTopicsAndClientOptions(t *testing.T) {
+	cfg := &config.Connector{
+		Dcp: dcpConfig.Dcp{
+			Metadata: dcpConfig.Metadata{
+				Type:   "kafka",
+				Config: map[string]string{"topic": "cp-topic"},
+			},
+		},
+		Kafka: config.Kafka{
+			Brokers:                []string{"127.0.0.1:9092"},
+			ClientID:               "svc-client",
+			MetadataTopics:         []string{"extra-topic", "orders"},
+			CollectionTopicMapping: map[string]string{"_default": "orders", "users": "users-topic"},
+			RejectionLog:           config.RejectionLog{Topic: "dlq-topic"},
+		},
+	}
+	got := buildEffectiveMetadataTopics(cfg)
+	want := []string{"cp-topic", "dlq-topic", "extra-topic", "orders", "users-topic"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected merged metadata topics %v, got %v", want, got)
+	}
+
+	cfgConnect := cfg.Clone()
+	cfgConnect.Dcp.Metadata = dcpConfig.Metadata{Type: "connect"}
+	gotConnect := buildEffectiveMetadataTopics(cfgConnect)
+	if !slices.Contains(gotConnect, defaultConnectOffsetsTopic) {
+		t.Fatalf("expected default connect offsets topic in %v", gotConnect)
+	}
+
+	cl, err := NewClientWithError(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := cl.(*client)
+	defer func() { _ = raw.Close() }()
+
+	if raw.dialer == nil || raw.dialer.ClientID != "svc-client" {
+		t.Fatalf("expected plaintext dialer ClientID=svc-client, got %+v", raw.dialer)
+	}
+	w := raw.Producer(nil)
+	if w.BatchSize != math.MaxInt {
+		t.Fatalf("expected BatchSize=math.MaxInt when ProducerBatchSize<=0, got %d", w.BatchSize)
+	}
+	_ = w.Close()
+
+	r := raw.Consumer("orders", 0, kafka.FirstOffset)
+	if r.Config().ReadLagInterval != -1 {
+		t.Fatalf("expected ReadLagInterval=-1, got %v", r.Config().ReadLagInterval)
+	}
+	_ = r.Close()
+
+	if err := raw.CreateCompactedTopic("cp", math.MaxInt32+1, 1); err == nil {
+		t.Fatal("expected error for partition > MaxInt32")
+	}
+	if err := raw.CreateCompactedTopic("cp", 1, math.MaxInt16+1); err == nil {
+		t.Fatal("expected error for replicationFactor > MaxInt16")
+	}
+}
+
+func TestCancelDialClosesActiveConnAndRejectsNewDials(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, aErr := ln.Accept(); aErr == nil {
+			accepted <- c
+		}
+	}()
+
+	cl, err := NewClientWithError(&config.Connector{
+		Kafka: config.Kafka{Brokers: []string{ln.Addr().String()}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := cl.(*client)
+
+	conn, err := raw.transport.Dial(context.Background(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("tracked dial failed: %v", err)
+	}
+	srvConn := <-accepted
+	defer func() { _ = srvConn.Close() }()
+
+	raw.CancelDial()
+
+	if _, wErr := conn.Write([]byte("x")); wErr == nil {
+		t.Fatal("expected active tracked connection to be closed by CancelDial")
+	}
+	if _, dErr := raw.transport.Dial(context.Background(), "tcp", ln.Addr().String()); !errors.Is(dErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled after CancelDial, got %v", dErr)
+	}
+}
+
+func TestFetchPartitionMessagesHandlesControlBatchOutOfRangeAndEmptyTail(t *testing.T) {
+	calls := 0
+	c := newTestClientWithRoundTrip(func(_ context.Context, _ net.Addr, msg protocol.Message) (protocol.Message, error) {
+		switch msg.(type) {
+		case *listoffsets.Request:
+			return &listoffsets.Response{
+				Topics: []listoffsets.ResponseTopic{{
+					Topic:      "cp",
+					Partitions: []listoffsets.ResponsePartition{{Partition: 0, Offset: 0}},
+				}},
+			}, nil
+		case *fetchAPI.Request:
+			calls++
+			switch calls {
+			case 1:
+				// Transient leader error triggers retry.
+				return &fetchAPI.Response{
+					Topics: []fetchAPI.ResponseTopic{{
+						Topic:      "cp",
+						Partitions: []fetchAPI.ResponsePartition{{Partition: 0, ErrorCode: int16(kafka.BrokerNotAvailable)}},
+					}},
+				}, nil
+			case 2:
+				// OffsetOutOfRange advances cursor to LogStartOffset=2.
+				return &fetchAPI.Response{
+					Topics: []fetchAPI.ResponseTopic{{
+						Topic: "cp",
+						Partitions: []fetchAPI.ResponsePartition{{
+							Partition:      0,
+							ErrorCode:      int16(kafka.OffsetOutOfRange),
+							LogStartOffset: 2,
+						}},
+					}},
+				}, nil
+			case 3:
+				// Transactional ControlBatch marker advances cursor to 4 without hanging.
+				stream := &protocol.RecordStream{
+					Records: []protocol.RecordReader{
+						&protocol.ControlBatch{BaseOffset: 3},
+					},
+				}
+				return &fetchAPI.Response{
+					Topics: []fetchAPI.ResponseTopic{{
+						Topic: "cp",
+						Partitions: []fetchAPI.ResponsePartition{{
+							Partition: 0,
+							RecordSet: protocol.RecordSet{Records: stream},
+						}},
+					}},
+				}, nil
+			default:
+				// Empty purged tail terminates cleanly.
+				return &fetchAPI.Response{
+					Topics: []fetchAPI.ResponseTopic{{
+						Topic:      "cp",
+						Partitions: []fetchAPI.ResponsePartition{{Partition: 0}},
+					}},
+				}, nil
+			}
+		default:
+			t.Fatalf("unexpected request %T", msg)
+			return nil, nil
+		}
+	})
+
+	var got []kafka.Message
+	if err := c.FetchPartitionMessages(context.Background(), "cp", 0, kafka.FirstOffset, 10, func(m kafka.Message) bool {
+		got = append(got, m)
+		return true
+	}); err != nil {
+		t.Fatalf("FetchPartitionMessages failed: %v", err)
+	}
+	if len(got) != 0 || calls != 4 {
+		t.Fatalf("expected 0 records and 4 fetch calls, got records=%d calls=%d", len(got), calls)
 	}
 }
