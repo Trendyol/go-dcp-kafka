@@ -9,6 +9,7 @@ import (
 
 type Event struct {
 	tracing.ListenerTrace
+	ScopeName      string
 	CollectionName string
 	EventTime      time.Time
 	Key            []byte

@@ -1,9 +1,9 @@
 package producer
 
 import (
+	"errors"
+	"fmt"
 	"time"
-
-	"github.com/Trendyol/go-dcp/helpers"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
@@ -21,27 +21,53 @@ type Producer struct {
 }
 
 func NewProducer(kafkaClient gKafka.Client,
-	config *config.Connector,
+	cfg *config.Connector,
 	dcpCheckpointCommit func(),
 	sinkResponseHandler gKafka.SinkResponseHandler,
 	completionHandler func(messages []kafka.Message, err error),
 ) (Producer, error) {
+	if kafkaClient == nil {
+		return Producer{}, errors.New("producer: kafka client cannot be nil")
+	}
+	if cfg == nil {
+		return Producer{}, errors.New("producer: config cannot be nil")
+	}
+
+	batchBytes, err := config.ParseProducerBatchBytes(cfg.Kafka.ProducerBatchBytes)
+	if err != nil {
+		return Producer{}, fmt.Errorf("producer: %w", err)
+	}
+
 	writer := kafkaClient.Producer(completionHandler)
 
 	if sinkResponseHandler != nil {
+		succeeded := false
+		defer func() {
+			if !succeeded && writer != nil {
+				_ = writer.Close()
+			}
+		}()
 		sinkResponseHandler.OnInit(&gKafka.SinkResponseHandlerInitContext{
-			Config:      config.Kafka,
+			Config:      cfg.Kafka.Clone(),
 			KafkaClient: kafkaClient,
 			Writer:      writer,
 		})
+		succeeded = true
+	}
+
+	var commitTickerDuration time.Duration
+	if cfg.Kafka.BatchCommitTickerDuration != nil {
+		commitTickerDuration = *cfg.Kafka.BatchCommitTickerDuration
 	}
 
 	return Producer{
 		ProducerBatch: newBatch(
-			config.Kafka.ProducerBatchTickerDuration,
+			cfg.Kafka.ProducerBatchTickerDuration,
+			commitTickerDuration,
 			writer,
-			config.Kafka.ProducerBatchSize,
-			int64(helpers.ResolveUnionIntOrStringValue(config.Kafka.ProducerBatchBytes)),
+			cfg.Kafka.ProducerBatchSize,
+			batchBytes,
+			cfg.Kafka.ConcurrentRequest,
 			dcpCheckpointCommit,
 			sinkResponseHandler,
 		),
@@ -49,7 +75,17 @@ func NewProducer(kafkaClient gKafka.Client,
 }
 
 func (p *Producer) StartBatch() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
 	p.ProducerBatch.StartBatchTicker()
+}
+
+func (p *Producer) StartCommitLoop() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.StartCommitLoop()
 }
 
 func (p *Producer) Produce(
@@ -58,14 +94,110 @@ func (p *Producer) Produce(
 	messages []kafka.Message,
 	isLastChunk bool,
 ) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
 	p.ProducerBatch.AddMessages(ctx, messages, eventTime, isLastChunk)
 }
 
+func (p *Producer) ProcessBatch(
+	count int,
+	mapAt func(i int) (time.Time, []kafka.Message),
+	ackFn func(),
+	commitFn func(),
+) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.ProcessBatch(count, mapAt, ackFn, commitFn)
+}
+
 func (p *Producer) Close() error {
+	if p == nil || p.ProducerBatch == nil {
+		return nil
+	}
 	p.ProducerBatch.Close()
-	return p.ProducerBatch.Writer.Close()
+	return p.ProducerBatch.closeWriter()
 }
 
 func (p *Producer) GetMetric() *Metric {
-	return p.ProducerBatch.metric
+	if p == nil || p.ProducerBatch == nil {
+		return &Metric{}
+	}
+	return p.ProducerBatch.GetMetricSnapshot()
+}
+
+func (p *Producer) SnapshotMetrics() MetricSnapshot {
+	if p == nil || p.ProducerBatch == nil {
+		return MetricSnapshot{}
+	}
+	return p.ProducerBatch.SnapshotMetrics()
+}
+
+func (p *Producer) Drain() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.Drain()
+}
+
+func (p *Producer) DrainErr() any {
+	if p == nil || p.ProducerBatch == nil {
+		return nil
+	}
+	return p.ProducerBatch.DrainErr()
+}
+
+func (p *Producer) TakeFatalErr() any {
+	if p == nil || p.ProducerBatch == nil {
+		return nil
+	}
+	return p.ProducerBatch.TakeFatalErr()
+}
+
+func (p *Producer) FlushPendingCommit() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.FlushPendingCommit()
+}
+
+func (p *Producer) MarkShuttingDown() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.MarkShuttingDown()
+}
+
+func (p *Producer) IsShuttingDown() bool {
+	return p != nil && p.ProducerBatch != nil && p.ProducerBatch.IsShuttingDown()
+}
+
+func (p *Producer) SetStopping(stopping bool) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.SetStopping(stopping)
+}
+
+func (p *Producer) IsStopping() bool {
+	return p != nil && p.ProducerBatch != nil && p.ProducerBatch.IsStopping()
+}
+
+func (p *Producer) SetForceCommit(force bool) {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.SetForceCommit(force)
+}
+
+func (p *Producer) Cancel() {
+	if p == nil || p.ProducerBatch == nil {
+		return
+	}
+	p.ProducerBatch.Cancel()
+}
+
+func (p *Producer) IsClosed() bool {
+	return p == nil || p.ProducerBatch == nil || p.ProducerBatch.IsClosed()
 }

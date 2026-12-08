@@ -1,187 +1,1090 @@
 package producer
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Trendyol/go-dcp-kafka/config"
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
 	"github.com/Trendyol/go-dcp-kafka/kafka/message"
 	"github.com/Trendyol/go-dcp/logger"
-
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
 )
 
+const defaultShutdownDrainTimeout = 15 * time.Second
+
+var errShutdownCanceled = fmt.Errorf("kafka produce canceled during shutdown: %w", context.Canceled)
+
+type messageWriter interface {
+	WriteMessages(ctx context.Context, msgs ...kafka.Message) error
+	Close() error
+}
+
 type Batch struct {
-	sinkResponseHandler gKafka.SinkResponseHandler
-	batchTicker         *time.Ticker
-	Writer              *kafka.Writer
-	dcpCheckpointCommit func()
-	metric              *Metric
-	messages            []kafka.Message
-	currentMessageBytes int64
-	batchTickerDuration time.Duration
-	batchLimit          int
-	batchBytes          int64
-	flushLock           sync.Mutex
-	isDcpRebalancing    bool
+	latestEventTime          time.Time
+	sinkResponseHandler      gKafka.SinkResponseHandler
+	batchTicker              *time.Ticker
+	batchCommitTicker        *time.Ticker
+	Writer                   *kafka.Writer
+	writerOverride           messageWriter
+	dcpCheckpointCommit      func()
+	metric                   *Metric
+	pipeline                 *producerPipeline
+	stopCh                   chan struct{}
+	reqCtx                   context.Context
+	reqCancel                context.CancelFunc
+	topicSuccessCounter      map[string]int64
+	topicErrorCounter        map[string]int64
+	messages                 []kafka.Message
+	pendingAcks              []func()
+	processLatencyHist       latencyHistogram
+	batchProduceHist         latencyHistogram
+	currentMessageBytes      int64
+	lastBatchSize            int64
+	lastBatchByteSize        int64
+	batchTickerDuration      time.Duration
+	commitTickerDuration     time.Duration
+	shutdownDrainTimeout     time.Duration
+	batchLimit               int
+	batchBytes               int64
+	concurrentRequest        int
+	batchInFlight            atomic.Int64
+	batchRequestSuccessTotal atomic.Uint64
+	batchRequestErrorTotal   atomic.Uint64
+	flushLock                sync.Mutex
+	commitMu                 sync.Mutex
+	loopMu                   sync.Mutex
+	loopsWG                  sync.WaitGroup
+	metricMu                 sync.Mutex
+	syncFatalMu              sync.Mutex
+	syncFatal                any
+	closeOnce                sync.Once
+	writerCloseOnce          sync.Once
+	writerCloseErr           error
+	hasUncommittedAcks       atomic.Bool
+	commitLoopRunning        atomic.Bool
+	batchLoopRunning         atomic.Bool
+	forceCommit              atomic.Bool
+	stopping                 atomic.Bool
+	shuttingDown             atomic.Bool
+	explicitClose            atomic.Bool
+	syncCanceled             atomic.Bool
+	closing                  atomic.Bool
+	isDcpRebalancing         bool
 }
 
 func newBatch(
 	batchTime time.Duration,
+	commitTime time.Duration,
 	writer *kafka.Writer,
 	batchLimit int,
 	batchBytes int64,
+	concurrentRequest int,
 	dcpCheckpointCommit func(),
 	sinkResponseHandler gKafka.SinkResponseHandler,
 ) *Batch {
-	batch := &Batch{
-		batchTickerDuration: batchTime,
-		batchTicker:         time.NewTicker(batchTime),
-		metric:              &Metric{},
-		messages:            make([]kafka.Message, 0, batchLimit),
-		Writer:              writer,
-		batchLimit:          batchLimit,
-		dcpCheckpointCommit: dcpCheckpointCommit,
-		batchBytes:          batchBytes,
-		sinkResponseHandler: sinkResponseHandler,
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	initialCap := max(batchLimit, 0)
+	b := &Batch{
+		batchTickerDuration:  batchTime,
+		commitTickerDuration: commitTime,
+		shutdownDrainTimeout: defaultShutdownDrainTimeout,
+		stopCh:               make(chan struct{}),
+		reqCtx:               reqCtx,
+		reqCancel:            reqCancel,
+		metric:               &Metric{},
+		topicSuccessCounter:  make(map[string]int64),
+		topicErrorCounter:    make(map[string]int64),
+		messages:             make([]kafka.Message, 0, initialCap),
+		Writer:               writer,
+		batchLimit:           batchLimit,
+		batchBytes:           batchBytes,
+		concurrentRequest:    max(concurrentRequest, 1),
+		dcpCheckpointCommit:  dcpCheckpointCommit,
+		sinkResponseHandler:  sinkResponseHandler,
 	}
-	return batch
+	if b.concurrentRequest > 1 {
+		b.pipeline = newProducerPipeline(b.concurrentRequest)
+	}
+	return b
+}
+
+func (b *Batch) activeWriter() messageWriter {
+	if b.writerOverride != nil {
+		return b.writerOverride
+	}
+	if b.Writer == nil {
+		return nil
+	}
+	return b.Writer
+}
+
+func (b *Batch) requestContext() context.Context {
+	if b.reqCtx != nil {
+		return b.reqCtx
+	}
+	return context.Background()
+}
+
+func (b *Batch) isClosed() bool {
+	if b.closing.Load() {
+		return true
+	}
+	if b.stopCh != nil {
+		select {
+		case <-b.stopCh:
+			return true
+		default:
+		}
+	}
+	return false
+}
+
+// IsClosed reports whether Cancel or Close has been initiated on this Batch.
+func (b *Batch) IsClosed() bool {
+	return b == nil || b.isClosed()
+}
+
+// SetStopping toggles graceful stream-stop mode so straggler flushes do not
+// panic inside go-dcp teardown; non-cancellation fatal errors remain latched
+// for retrieval via TakeFatalErr.
+func (b *Batch) SetStopping(stopping bool) {
+	if b == nil {
+		return
+	}
+	b.stopping.Store(stopping)
+}
+
+// MarkShuttingDown permanently latches shutdown mode so concurrent stream-start
+// or rebalance-end hooks cannot clear stopping or forceCommit during teardown.
+func (b *Batch) MarkShuttingDown() {
+	if b == nil {
+		return
+	}
+	b.shuttingDown.Store(true)
+	b.stopping.Store(true)
+	b.forceCommit.Store(true)
+}
+
+// IsShuttingDown reports whether permanent shutdown mode has been latched.
+func (b *Batch) IsShuttingDown() bool {
+	return b != nil && b.shuttingDown.Load()
+}
+
+// IsStopping reports whether the stream is in graceful stop or shutdown mode.
+func (b *Batch) IsStopping() bool {
+	return b != nil && (b.stopping.Load() || b.shuttingDown.Load())
+}
+
+func (b *Batch) isStopping() bool {
+	return b.stopping.Load() || b.shuttingDown.Load()
+}
+
+// SetForceCommit switches between periodic decoupled checkpoint commits and
+// immediate commits after each acknowledged batch (used during rebalance/shutdown).
+func (b *Batch) SetForceCommit(force bool) {
+	if b == nil {
+		return
+	}
+	b.forceCommit.Store(force)
+}
+
+func (b *Batch) isForceCommit() bool {
+	return b.forceCommit.Load() || b.shuttingDown.Load()
+}
+
+// MarkExplicitClose marks that the caller explicitly called Connector.Close()
+// (distinguishing graceful teardown from finite-mode stream completion so genuine
+// final-flush write timeouts in finite mode still surface as fatal errors).
+func (b *Batch) MarkExplicitClose() {
+	if b == nil {
+		return
+	}
+	b.explicitClose.Store(true)
+	b.MarkShuttingDown()
+}
+
+func (b *Batch) isShutdownCancellation(err error) bool {
+	if b.requestContext().Err() != nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) && (b.closing.Load() || b.shuttingDown.Load()) {
+		return true
+	}
+	if b.closing.Load() || b.explicitClose.Load() {
+		return errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, os.ErrDeadlineExceeded) ||
+			errors.Is(err, net.ErrClosed)
+	}
+	return false
+}
+
+func (b *Batch) isShutdownPanicVal(v any) bool {
+	err, ok := v.(error)
+	if !ok {
+		return false
+	}
+	return errors.Is(err, errShutdownCanceled) ||
+		(errors.Is(err, context.Canceled) && (b.isClosed() || b.requestContext().Err() != nil))
+}
+
+func (b *Batch) recordSyncFatal(val any) {
+	if val == nil {
+		return
+	}
+	b.syncFatalMu.Lock()
+	if b.syncFatal == nil {
+		b.syncFatal = val
+	}
+	b.syncFatalMu.Unlock()
+}
+
+func (b *Batch) peekSyncFatal() any {
+	b.syncFatalMu.Lock()
+	sf := b.syncFatal
+	b.syncFatalMu.Unlock()
+	return sf
+}
+
+func (b *Batch) takeSyncFatal() any {
+	b.syncFatalMu.Lock()
+	sf := b.syncFatal
+	b.syncFatal = nil
+	b.syncFatalMu.Unlock()
+	return sf
+}
+
+func (b *Batch) checkSyncFatalOrHalted() bool {
+	if sf := b.peekSyncFatal(); sf != nil {
+		if !b.isStopping() && !b.isClosed() {
+			if taken := b.takeSyncFatal(); taken != nil {
+				panic(taken)
+			}
+			panic(sf)
+		}
+		return true
+	}
+	return b.isClosed() || b.syncCanceled.Load()
+}
+
+func (b *Batch) isSyncHalted() bool {
+	return b.isClosed() || b.syncCanceled.Load() || b.peekSyncFatal() != nil
+}
+
+func (b *Batch) hasFatalErr() bool {
+	if b.peekSyncFatal() != nil {
+		return true
+	}
+	return b.pipeline != nil && b.pipeline.hasFatal()
+}
+
+func (b *Batch) wasCanceled() bool {
+	if b.syncCanceled.Load() {
+		return true
+	}
+	return b.pipeline != nil && b.pipeline.wasCanceled()
+}
+
+// TakeFatalErr returns and clears any latched fatal error captured during
+// async execution or suppressed during graceful stream stop.
+func (b *Batch) TakeFatalErr() any {
+	if b == nil {
+		return nil
+	}
+	sf := b.takeSyncFatal()
+	var pf any
+	if b.pipeline != nil {
+		pf = b.pipeline.takeFatal()
+	}
+	if sf != nil {
+		return sf
+	}
+	return pf
+}
+
+// Cancel aborts any in-flight Kafka WriteMessages calls and wakes blocked pipeline waiters.
+func (b *Batch) Cancel() {
+	if b == nil {
+		return
+	}
+	b.closing.Store(true)
+	if b.reqCancel != nil {
+		b.reqCancel()
+	}
+	if b.pipeline != nil {
+		b.pipeline.wake()
+	}
+}
+
+func (b *Batch) closeStopCh() {
+	if b.stopCh == nil {
+		return
+	}
+	select {
+	case <-b.stopCh:
+	default:
+		close(b.stopCh)
+	}
 }
 
 func (b *Batch) StartBatchTicker() {
+	if b == nil || b.batchTickerDuration <= 0 {
+		return
+	}
+	b.loopMu.Lock()
+	if b.isClosed() || b.batchLoopRunning.Load() {
+		b.loopMu.Unlock()
+		return
+	}
+	ticker := time.NewTicker(b.batchTickerDuration)
+	b.batchTicker = ticker
+	b.batchLoopRunning.Store(true)
+	b.loopsWG.Add(1)
+	stopCh := b.stopCh
+	b.loopMu.Unlock()
+
 	go func() {
+		defer func() {
+			ticker.Stop()
+			b.batchLoopRunning.Store(false)
+			b.loopsWG.Done()
+		}()
 		for {
-			<-b.batchTicker.C
-			b.FlushMessages()
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				b.FlushMessages()
+			}
 		}
 	}()
 }
 
-func (b *Batch) Close() {
-	b.batchTicker.Stop()
-	b.FlushMessages()
+// StartCommitLoop runs periodic decoupled checkpoint commits while uncommitted
+// acknowledgments exist. It exits cleanly on Close.
+func (b *Batch) StartCommitLoop() {
+	if b == nil || b.commitTickerDuration <= 0 {
+		return
+	}
+	b.loopMu.Lock()
+	if b.isClosed() || b.commitLoopRunning.Load() {
+		b.loopMu.Unlock()
+		return
+	}
+	ticker := time.NewTicker(b.commitTickerDuration)
+	b.batchCommitTicker = ticker
+	b.commitLoopRunning.Store(true)
+	b.loopsWG.Add(1)
+	stopCh := b.stopCh
+	b.loopMu.Unlock()
+
+	go func() {
+		defer func() {
+			ticker.Stop()
+			b.commitLoopRunning.Store(false)
+			b.loopsWG.Done()
+		}()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				b.FlushPendingCommit()
+			}
+		}
+	}()
 }
 
+func (b *Batch) commitAfterAck(commitFn func()) {
+	b.hasUncommittedAcks.Store(true)
+	if !b.commitLoopRunning.Load() || b.isForceCommit() {
+		b.runCommit(commitFn)
+	}
+}
+
+// FlushPendingCommit persists the latest acknowledged checkpoints if any new
+// acks occurred since the previous commit and no fatal error has been latched.
+func (b *Batch) FlushPendingCommit() {
+	if b == nil || b.hasFatalErr() || b.wasCanceled() {
+		return
+	}
+	if !b.hasUncommittedAcks.Load() {
+		return
+	}
+	b.runCommit(b.dcpCheckpointCommit)
+}
+
+func (b *Batch) runCommit(commitFn func()) {
+	fn := commitFn
+	if fn == nil {
+		fn = b.dcpCheckpointCommit
+	}
+	if fn == nil {
+		return
+	}
+	b.commitMu.Lock()
+	defer b.commitMu.Unlock()
+	if b.hasFatalErr() || b.wasCanceled() {
+		return
+	}
+	if !b.hasUncommittedAcks.Swap(false) {
+		return
+	}
+	fn()
+}
+
+// Drain waits for all in-flight pipelined produce requests and acks to finish,
+// re-panicking any latched fatal error.
+func (b *Batch) Drain() {
+	if b == nil {
+		return
+	}
+	if b.pipeline != nil {
+		b.pipeline.drain(true)
+	}
+	if sf := b.takeSyncFatal(); sf != nil {
+		panic(sf)
+	}
+}
+
+// DrainErr waits for all in-flight pipelined produce requests and acks to finish
+// without panicking, keeping any fatal error latched for TakeFatalErr.
+func (b *Batch) DrainErr() any {
+	if b == nil {
+		return nil
+	}
+	var pf any
+	if b.pipeline != nil {
+		pf = b.pipeline.drain(false)
+	}
+	if sf := b.peekSyncFatal(); sf != nil {
+		return sf
+	}
+	return pf
+}
+
+func (b *Batch) Close() {
+	if b == nil {
+		return
+	}
+	b.closeOnce.Do(func() {
+		b.MarkShuttingDown()
+
+		// Arm bounded shutdown drain timer BEFORE acquiring flushLock so a blocked
+		// WriteMessages call when Kafka is unreachable cannot hang teardown forever.
+		drainTimeout := b.shutdownDrainTimeout
+		if drainTimeout <= 0 {
+			drainTimeout = defaultShutdownDrainTimeout
+		}
+		timer := time.AfterFunc(drainTimeout, b.Cancel)
+		defer timer.Stop()
+
+		b.loopMu.Lock()
+		b.closeStopCh()
+		if b.batchTicker != nil {
+			b.batchTicker.Stop()
+		}
+		if b.batchCommitTicker != nil {
+			b.batchCommitTicker.Stop()
+		}
+		b.loopMu.Unlock()
+
+		// Flush any buffered legacy messages before shutting down.
+		b.flushLock.Lock()
+		if len(b.messages) > 0 && !b.isDcpRebalancing && !b.syncCanceled.Load() && b.peekSyncFatal() == nil {
+			b.flushLocked(true)
+		}
+		b.clearBufferLocked()
+		b.flushLock.Unlock()
+
+		b.DrainErr()
+		b.FlushPendingCommit()
+
+		b.loopsWG.Wait()
+		b.Cancel()
+	})
+}
+
+func (b *Batch) closeWriter() error {
+	if b == nil {
+		return nil
+	}
+	b.writerCloseOnce.Do(func() {
+		if w := b.activeWriter(); w != nil {
+			b.writerCloseErr = w.Close()
+		}
+	})
+	return b.writerCloseErr
+}
+
+// PrepareStartRebalancing enters rebalancing mode and drops un-acknowledged
+// buffered messages in legacy mode (they will replay from the last checkpoint).
 func (b *Batch) PrepareStartRebalancing() {
+	if b == nil {
+		return
+	}
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
 
 	b.isDcpRebalancing = true
-	b.messages = b.messages[:0]
-	b.currentMessageBytes = 0
+	b.clearBufferLocked()
 }
 
 func (b *Batch) PrepareEndRebalancing() {
+	if b == nil {
+		return
+	}
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
 
 	b.isDcpRebalancing = false
 }
 
+func (b *Batch) clearBufferLocked() {
+	maxCap := maxRetainedSliceCap(b.batchLimit)
+	if cap(b.messages) > maxCap {
+		b.messages = make([]kafka.Message, 0, max(b.batchLimit, 0))
+	} else {
+		clear(b.messages)
+		b.messages = b.messages[:0]
+	}
+	if cap(b.pendingAcks) > maxRetainedPendingAcks {
+		b.pendingAcks = nil
+	} else {
+		clear(b.pendingAcks)
+		b.pendingAcks = b.pendingAcks[:0]
+	}
+	b.currentMessageBytes = 0
+	b.latestEventTime = time.Time{}
+}
+
+func (b *Batch) wouldExceedLimit(addCount int, addBytes int64) bool {
+	if b.batchLimit > 0 && len(b.messages)+addCount > b.batchLimit {
+		return true
+	}
+	if b.batchBytes > 0 && b.currentMessageBytes+addBytes > b.batchBytes {
+		return true
+	}
+	return false
+}
+
+func (b *Batch) shouldFlush(count int, totalBytes int64) bool {
+	if b.batchLimit > 0 && count >= b.batchLimit {
+		return true
+	}
+	if b.batchBytes > 0 && totalBytes >= b.batchBytes {
+		return true
+	}
+	return false
+}
+
+func (b *Batch) slotWouldExceedLimit(slot *batchSlot, addBytes int64) bool {
+	if len(slot.messages) == 0 {
+		return false
+	}
+	if b.batchLimit > 0 && len(slot.messages)+1 > b.batchLimit {
+		return true
+	}
+	if b.batchBytes > 0 && slot.byteSize+addBytes > b.batchBytes {
+		return true
+	}
+	return false
+}
+
+// AddMessages appends messages to the batch in legacy single-event mode,
+// flushing pre-append whenever adding a message would exceed batchLimit or
+// batchBytes, and deferring ctx.Ack() strictly until after Kafka write succeeds.
 func (b *Batch) AddMessages(ctx *models.ListenerContext, messages []kafka.Message, eventTime time.Time, isLastChunk bool) {
 	b.flushLock.Lock()
+	defer b.flushLock.Unlock()
+
 	if b.isDcpRebalancing {
 		logger.Log.Error("could not add new message to batch while rebalancing")
-		b.flushLock.Unlock()
 		return
 	}
-	b.messages = append(b.messages, messages...)
-	b.currentMessageBytes += totalSizeOfMessages(messages)
-	if isLastChunk {
-		ctx.Ack()
-	}
-	b.flushLock.Unlock()
-
-	if isLastChunk {
-		b.metric.KafkaConnectorLatency = time.Since(eventTime).Milliseconds()
+	if b.checkSyncFatalOrHalted() {
+		return
 	}
 
-	if len(b.messages) >= b.batchLimit || b.currentMessageBytes >= b.batchBytes {
-		b.FlushMessages()
+	if len(messages) == 0 {
+		if isLastChunk && ctx != nil {
+			if len(b.messages) > 0 {
+				b.pendingAcks = append(b.pendingAcks, ctx.Ack)
+			} else {
+				ctx.Ack()
+				b.commitAfterAck(nil)
+			}
+		}
+		return
+	}
+
+	lastIdx := len(messages) - 1
+	for i, msg := range messages {
+		msgBytes := messageSize(msg)
+		if len(b.messages) > 0 && b.wouldExceedLimit(1, msgBytes) {
+			b.flushLocked(false)
+			if b.isSyncHalted() {
+				return
+			}
+		}
+
+		b.messages = append(b.messages, msg)
+		b.currentMessageBytes += msgBytes
+		if !eventTime.IsZero() {
+			b.latestEventTime = eventTime
+		}
+		if i == lastIdx && isLastChunk && ctx != nil {
+			b.pendingAcks = append(b.pendingAcks, ctx.Ack)
+		}
+
+		if b.shouldFlush(len(b.messages), b.currentMessageBytes) {
+			b.flushLocked(false)
+			if b.isSyncHalted() {
+				return
+			}
+		}
 	}
 }
 
 func (b *Batch) FlushMessages() {
 	b.flushLock.Lock()
 	defer b.flushLock.Unlock()
-	if b.isDcpRebalancing {
+
+	if b.isDcpRebalancing || b.checkSyncFatalOrHalted() {
 		return
 	}
 	if len(b.messages) > 0 {
-		startedTime := time.Now()
-		err := b.Writer.WriteMessages(context.Background(), b.messages...)
-
-		if err != nil && b.sinkResponseHandler == nil {
-			err = fmt.Errorf("batch producer flush error %v", err)
-			logger.Log.Error("error while flush", "error", err)
-			panic(err)
-		}
-
-		b.metric.BatchProduceLatency = time.Since(startedTime).Milliseconds()
-
-		if b.sinkResponseHandler != nil {
-			switch e := err.(type) {
-			case nil:
-				b.handleResponseSuccess()
-			case kafka.WriteErrors:
-				b.handleWriteError(e)
-			case kafka.MessageTooLargeError:
-				b.handleMessageTooLargeError(e)
-			default:
-				b.handleResponseError(e)
-				logger.Log.Error("batch producer flush default error", "error", err)
-			}
-		}
-
-		b.messages = b.messages[:0]
-		b.currentMessageBytes = 0
-		b.batchTicker.Reset(b.batchTickerDuration)
+		b.flushLocked(false)
+		return
 	}
-	b.dcpCheckpointCommit()
+	b.FlushPendingCommit()
 }
 
-func (b *Batch) handleWriteError(writeErrors kafka.WriteErrors) {
+func (b *Batch) flushLocked(suppressPanic bool) {
+	if len(b.messages) == 0 {
+		return
+	}
+	panicVal, canceled := b.executeMessagesSafe(b.messages, b.currentMessageBytes, b.latestEventTime)
+	if canceled {
+		b.syncCanceled.Store(true)
+		b.clearBufferLocked()
+		return
+	}
+	if panicVal != nil {
+		b.recordSyncFatal(panicVal)
+		b.clearBufferLocked()
+		if suppressPanic || b.isStopping() || b.isClosed() {
+			return
+		}
+		b.takeSyncFatal()
+		panic(panicVal)
+	}
+
+	acks := make([]func(), len(b.pendingAcks))
+	copy(acks, b.pendingAcks)
+	b.clearBufferLocked()
+	b.resetBatchTicker()
+
+	for _, ack := range acks {
+		if ack != nil {
+			ack()
+		}
+	}
+	if len(acks) > 0 {
+		b.commitAfterAck(nil)
+	}
+}
+
+func (b *Batch) resetBatchTicker() {
+	if b.batchTickerDuration <= 0 {
+		return
+	}
+	b.loopMu.Lock()
+	if b.batchTicker != nil && !b.isClosed() {
+		b.batchTicker.Reset(b.batchTickerDuration)
+	}
+	b.loopMu.Unlock()
+}
+
+// ProcessBatch processes a micro-batch delivered by go-dcp's BatchConsumer.
+// Offsets are acknowledged via ackFn strictly after every mapped Kafka message
+// chunk in the batch has been written (or finalized by SinkResponseHandler).
+func (b *Batch) ProcessBatch(
+	count int,
+	mapAt func(i int) (time.Time, []kafka.Message),
+	ackFn func(),
+	commitFn func(),
+) {
+	if b == nil || count <= 0 {
+		return
+	}
+	if b.pipeline != nil {
+		b.processBatchPipelined(count, mapAt, ackFn, commitFn)
+		return
+	}
+	b.processBatchSync(count, mapAt, ackFn, commitFn)
+}
+
+func (b *Batch) chunkWouldExceedLimit(chunkLen int, chunkBytes, addBytes int64) bool {
+	if chunkLen == 0 {
+		return false
+	}
+	if b.batchLimit > 0 && chunkLen+1 > b.batchLimit {
+		return true
+	}
+	return b.batchBytes > 0 && chunkBytes+addBytes > b.batchBytes
+}
+
+func (b *Batch) executeSyncChunk(chunk []kafka.Message, chunkBytes int64, latestTime time.Time) bool {
+	if len(chunk) == 0 {
+		return true
+	}
+	panicVal, canceled := b.executeMessagesSafe(chunk, chunkBytes, latestTime)
+	if canceled {
+		b.syncCanceled.Store(true)
+		return false
+	}
+	if panicVal != nil {
+		b.recordSyncFatal(panicVal)
+		if b.isStopping() || b.isClosed() {
+			return false
+		}
+		b.takeSyncFatal()
+		panic(panicVal)
+	}
+	return true
+}
+
+func (b *Batch) processBatchSync(
+	count int,
+	mapAt func(i int) (time.Time, []kafka.Message),
+	ackFn func(),
+	commitFn func(),
+) {
+	b.flushLock.Lock()
+	defer b.flushLock.Unlock()
+
+	if b.isDcpRebalancing {
+		logger.Log.Error("could not process batch while rebalancing")
+		return
+	}
+	if b.checkSyncFatalOrHalted() {
+		return
+	}
+
+	chunk := make([]kafka.Message, 0, min(max(b.batchLimit, 16), count))
+	var chunkBytes int64
+	var latestTime time.Time
+
+	flushChunk := func() bool {
+		ok := b.executeSyncChunk(chunk, chunkBytes, latestTime)
+		clear(chunk)
+		chunk = chunk[:0]
+		chunkBytes = 0
+		return ok
+	}
+
+	for i := range count {
+		evTime, msgs := mapAt(i)
+		for _, msg := range msgs {
+			msgBytes := messageSize(msg)
+			if b.chunkWouldExceedLimit(len(chunk), chunkBytes, msgBytes) && !flushChunk() {
+				return
+			}
+			chunk = append(chunk, msg)
+			chunkBytes += msgBytes
+			if !evTime.IsZero() {
+				latestTime = evTime
+			}
+			if b.shouldFlush(len(chunk), chunkBytes) && !flushChunk() {
+				return
+			}
+		}
+	}
+
+	if !flushChunk() {
+		return
+	}
+
+	if ackFn != nil {
+		ackFn()
+	}
+	if ackFn != nil || commitFn != nil {
+		b.commitAfterAck(commitFn)
+	}
+}
+
+func (b *Batch) processBatchPipelined(
+	count int,
+	mapAt func(i int) (time.Time, []kafka.Message),
+	ackFn func(),
+	commitFn func(),
+) {
+	if !b.pipeline.beginMapping(b) {
+		return
+	}
+	mappingActive := true
+	var slot *batchSlot
+	defer func() {
+		if slot != nil {
+			b.pipeline.recycleSlot(slot, b.batchLimit)
+		}
+		if mappingActive {
+			b.pipeline.endMapping()
+		}
+	}()
+
+	var ok bool
+	slot, ok = b.pipeline.acquireSlot(b, b.batchLimit)
+	if !ok {
+		return
+	}
+
+	submitted := 0
+	for i := range count {
+		evTime, msgs := mapAt(i)
+		for _, msg := range msgs {
+			msgBytes := messageSize(msg)
+			if b.slotWouldExceedLimit(slot, msgBytes) {
+				cur := slot
+				slot = nil
+				if !b.pipeline.submit(b, cur, nil, nil, false) {
+					return
+				}
+				submitted++
+				slot, ok = b.pipeline.acquireSlot(b, b.batchLimit)
+				if !ok {
+					return
+				}
+			}
+			slot.add(msg, msgBytes, evTime)
+		}
+	}
+
+	if len(slot.messages) > 0 {
+		cur := slot
+		slot = nil
+		mappingActive = false
+		if b.pipeline.submit(b, cur, ackFn, commitFn, true) && b.isForceCommit() {
+			b.pipeline.drain(!b.isStopping() && !b.isClosed())
+		}
+		return
+	}
+
+	b.pipeline.recycleSlot(slot, b.batchLimit)
+	slot = nil
+	if submitted > 0 || ackFn != nil || commitFn != nil {
+		mappingActive = false
+		if b.pipeline.submitSkipped(b, ackFn, commitFn, true) && b.isForceCommit() {
+			b.pipeline.drain(!b.isStopping() && !b.isClosed())
+		}
+	}
+}
+
+func (b *Batch) executeMessagesSafe(msgs []kafka.Message, estBytes int64, eventTime time.Time) (panicVal any, canceled bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if b.isShutdownPanicVal(r) {
+				canceled = true
+				panicVal = nil
+				return
+			}
+			panicVal = r
+		}
+	}()
+	return nil, b.executeMessages(msgs, estBytes, eventTime)
+}
+
+func countTopics(msgs []kafka.Message) map[string]int64 {
+	counts := make(map[string]int64)
+	for i := range msgs {
+		counts[msgs[i].Topic]++
+	}
+	return counts
+}
+
+func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
+	w := b.activeWriter()
+	if w == nil {
+		panic(errors.New("batch producer writer is nil"))
+	}
+
+	b.batchInFlight.Add(1)
+	defer b.batchInFlight.Add(-1)
+
+	pending := msgs
+	pendingBytes := estBytes
+	for len(pending) > 0 {
+		reqCtx := b.requestContext()
+		if reqCtx.Err() != nil {
+			return true
+		}
+
+		startedTime := time.Now()
+		err := w.WriteMessages(reqCtx, pending...)
+		elapsed := time.Since(startedTime)
+
+		if err != nil && b.isShutdownCancellation(err) {
+			return true
+		}
+
+		b.recordProduceMetrics(elapsed, len(pending), pendingBytes, err)
+
+		if err == nil {
+			b.recordBatchTopicOutcomes(countTopics(pending), true)
+			if b.sinkResponseHandler != nil {
+				b.handleResponseSuccess(reqCtx, pending)
+			}
+			break
+		}
+
+		if b.sinkResponseHandler == nil {
+			b.recordBatchTopicOutcomes(countTopics(pending), false)
+			safeErr := fmt.Errorf("batch producer flush error: %s", config.SanitizeURLCredentialsInText(err.Error()))
+			logger.Log.Error("error while flush", "error", safeErr)
+			panic(fmt.Errorf("batch producer flush error: %w", err))
+		}
+
+		var writeErrors kafka.WriteErrors
+		var tooLargeErr kafka.MessageTooLargeError
+		switch {
+		case errors.As(err, &writeErrors):
+			b.handleWriteError(reqCtx, pending, writeErrors, err)
+			pending = nil
+		case errors.As(err, &tooLargeErr):
+			next := b.handleMessageTooLargeError(reqCtx, pending, tooLargeErr)
+			if len(next) == 0 {
+				pending = nil
+				break
+			}
+			pending = next
+			pendingBytes = totalSizeOfMessages(pending)
+		default:
+			b.recordBatchTopicOutcomes(countTopics(pending), false)
+			logger.Log.Error("batch producer flush default error", "error", config.SanitizeURLCredentialsInText(err.Error()))
+			b.handleResponseError(reqCtx, pending, err)
+			pending = nil
+		}
+		if reqCtx.Err() != nil {
+			return true
+		}
+	}
+
+	b.recordProcessLatency(eventTime)
+	return false
+}
+
+func (b *Batch) handleWriteError(ctx context.Context, msgs []kafka.Message, writeErrors kafka.WriteErrors, fallbackErr error) {
+	if len(writeErrors) != len(msgs) {
+		logger.Log.Warn(
+			"kafka write errors length mismatch; reporting all batch messages as failed",
+			"errors", len(writeErrors),
+			"messages", len(msgs),
+		)
+		b.recordBatchTopicOutcomes(countTopics(msgs), false)
+		b.handleResponseError(ctx, msgs, fallbackErr)
+		return
+	}
 	for i := range writeErrors {
+		if ctx.Err() != nil {
+			return
+		}
 		if writeErrors[i] != nil {
+			b.recordTopicOutcome(msgs[i].Topic, false)
 			b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
-				Message: convertKafkaMessage(b.messages[i]),
+				Context: ctx,
+				Message: convertKafkaMessage(msgs[i]),
 				Err:     writeErrors[i],
 			})
 		} else {
+			b.recordTopicOutcome(msgs[i].Topic, true)
 			b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
-				Message: convertKafkaMessage(b.messages[i]),
+				Context: ctx,
+				Message: convertKafkaMessage(msgs[i]),
 				Err:     nil,
 			})
 		}
 	}
 }
 
-func (b *Batch) handleResponseError(err error) {
-	for _, msg := range b.messages {
+func (b *Batch) handleResponseError(ctx context.Context, msgs []kafka.Message, err error) {
+	for _, msg := range msgs {
+		if ctx.Err() != nil {
+			return
+		}
 		b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
+			Context: ctx,
 			Message: convertKafkaMessage(msg),
 			Err:     err,
 		})
 	}
 }
 
-func (b *Batch) handleResponseSuccess() {
-	for _, msg := range b.messages {
+func (b *Batch) handleResponseSuccess(ctx context.Context, msgs []kafka.Message) {
+	for _, msg := range msgs {
 		b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
+			Context: ctx,
 			Message: convertKafkaMessage(msg),
 			Err:     nil,
 		})
 	}
 }
 
-func (b *Batch) handleMessageTooLargeError(mTooLargeError kafka.MessageTooLargeError) {
+func sameMessageIdentity(a, b kafka.Message) bool {
+	return a.Topic == b.Topic && bytes.Equal(a.Key, b.Key) && bytes.Equal(a.Value, b.Value)
+}
+
+func (b *Batch) handleMessageTooLargeError(
+	ctx context.Context,
+	msgs []kafka.Message,
+	mTooLargeError kafka.MessageTooLargeError,
+) []kafka.Message {
+	if ctx.Err() != nil {
+		return nil
+	}
+	b.recordTopicOutcome(mTooLargeError.Message.Topic, false)
 	b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
+		Context: ctx,
 		Message: convertKafkaMessage(mTooLargeError.Message),
 		Err:     mTooLargeError,
 	})
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	if len(mTooLargeError.Remaining) > 0 && len(mTooLargeError.Remaining) < len(msgs) {
+		return mTooLargeError.Remaining
+	}
+
+	// If a writer returned MessageTooLargeError without a strictly smaller Remaining
+	// slice, report all unsent sibling messages to OnError rather than dropping them.
+	if len(msgs) > 1 {
+		skippedOversized := false
+		for _, msg := range msgs {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !skippedOversized && sameMessageIdentity(msg, mTooLargeError.Message) {
+				skippedOversized = true
+				continue
+			}
+			b.recordTopicOutcome(msg.Topic, false)
+			b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
+				Context: ctx,
+				Message: convertKafkaMessage(msg),
+				Err:     mTooLargeError,
+			})
+		}
+	}
+	return nil
 }
 
 func convertKafkaMessage(src kafka.Message) *message.KafkaMessage {
@@ -194,15 +1097,18 @@ func convertKafkaMessage(src kafka.Message) *message.KafkaMessage {
 	}
 }
 
-func totalSizeOfMessages(messages []kafka.Message) int64 {
-	var size int
-	for _, m := range messages {
-		headerSize := 0
-		for _, header := range m.Headers {
-			headerSize += 2 + len(header.Key)
-			headerSize += len(header.Value)
-		}
-		size += 14 + (4 + len(m.Key)) + (4 + len(m.Value)) + headerSize
+func messageSize(m kafka.Message) int64 {
+	var headerSize int64
+	for _, header := range m.Headers {
+		headerSize += 2 + int64(len(header.Key)) + int64(len(header.Value))
 	}
-	return int64(size)
+	return 14 + (4 + int64(len(m.Key))) + (4 + int64(len(m.Value))) + headerSize
+}
+
+func totalSizeOfMessages(messages []kafka.Message) int64 {
+	var size int64
+	for _, m := range messages {
+		size += messageSize(m)
+	}
+	return size
 }

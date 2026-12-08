@@ -3,33 +3,110 @@ name: Integration
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
   pull_request:
     branches: [master]
     types: [opened, reopened, synchronize]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      kafka_version:
+        description: 'Apache Kafka version to test'
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - '3.9.2'
+          - '4.0.2'
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  integration:
+  plan:
+    name: Resolve Kafka Matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Select Kafka versions
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.kafka_version }}
+        run: |
+          img_39="apache/kafka:3.9.2@sha256:05b4616e0702ef2729327705d54ad6b50ea70b271c4b730fabd2320789fb7b02"
+          img_40="apache/kafka:4.0.2@sha256:836cafdad9f4825880d7cf1d5a21202915ae2527bd0ef1c3600c526ed7814d1f"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_VERSION" = "3.9.2" ]; then
+            versions=$(jq -nc --arg i "$img_39" '[{"kafka_version":"3.9.2","kafka_image":$i}]')
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_VERSION" = "4.0.2" ]; then
+            versions=$(jq -nc --arg i "$img_40" '[{"kafka_version":"4.0.2","kafka_image":$i}]')
+          else
+            versions=$(jq -nc --arg i39 "$img_39" --arg i40 "$img_40" '[{"kafka_version":"3.9.2","kafka_image":$i39},{"kafka_version":"4.0.2","kafka_image":$i40}]')
+          fi
+          echo "versions=${versions}" >> "$GITHUB_OUTPUT"
+          echo "Selected Kafka matrix: ${versions}"
+
+  integration:
+    name: Integration (Kafka ${{ matrix.kafka_version }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.versions) }}
+    env:
+      KAFKA_IMAGE: ${{ matrix.kafka_image }}
+      KAFKA_BROKERS: localhost:9092
+      CB_HOST: localhost:8091
+      CB_USERNAME: user
+      CB_PASSWORD: password
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v4
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/integration/go.sum
 
-      - name: Start containers
+      - name: Start Couchbase and Kafka ${{ matrix.kafka_version }}
         run: make compose
 
-      - name: Integration Test
-        run: go test -v test/integration/integration_test.go
-        env:
-          INPUT_PUBLISH: false
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run integration tests
+        run: |
+          go mod download
+          go mod verify
+          (cd test/integration && go mod download && go mod verify && go test -v -race -count=1 -timeout=10m .)
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Stop containers
+        if: always()
+        run: docker compose down -v --remove-orphans

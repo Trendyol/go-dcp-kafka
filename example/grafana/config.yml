@@ -9,11 +9,12 @@ dcp:
 metadata:
   type: couchbase
   config:
-    bucket: dcp-test
+    bucket: checkpoint
     scope: _default
     collection: _default
 kafka:
   collectionTopicMapping:
     _default: topic-test
   brokers:
-    - redpanda:9092
+    - kafka:29092
+  allowAutoTopicCreation: true

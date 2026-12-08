@@ -1,27 +1,34 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
-
-	"github.com/Trendyol/go-dcp/metadata"
-	"github.com/Trendyol/go-dcp/models"
-	"github.com/Trendyol/go-dcp/wrapper"
 
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
 	"github.com/Trendyol/go-dcp/logger"
-	"github.com/json-iterator/go"
+	"github.com/Trendyol/go-dcp/metadata"
+	"github.com/Trendyol/go-dcp/models"
+	"github.com/Trendyol/go-dcp/wrapper"
+	jsoniter "github.com/json-iterator/go"
 	"github.com/segmentio/kafka-go"
 )
 
+const defaultConnectMetadataTopic = "connect-offsets"
+
 type connectMetadata struct {
-	kafkaClient gKafka.Client
-	writer      *kafka.Writer
-	topic       string
-	groupName   string
-	bucketName  string
+	kafkaClient   gKafka.Client
+	writer        topicMessageWriter
+	readerFactory readerFactory
+	topic         string
+	groupName     string
+	bucketName    string
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 type keyElementData struct {
@@ -43,19 +50,20 @@ func (k keyElement) MarshalJSON() ([]byte, error) {
 }
 
 func (k *keyElement) UnmarshalJSON(data []byte) error {
-	if len(data) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return nil
 	}
 
-	switch data[0] {
+	switch trimmed[0] {
 	case '"':
 		k.IsString = true
-		return jsoniter.Unmarshal(data, &k.StrVal)
+		return jsoniter.Unmarshal(trimmed, &k.StrVal)
 	case '{':
 		k.IsString = false
-		return jsoniter.Unmarshal(data, &k.DataVal)
+		return jsoniter.Unmarshal(trimmed, &k.DataVal)
 	default:
-		return fmt.Errorf("unexpected JSON token for KeyElement: %s", string(data[0]))
+		return fmt.Errorf("unexpected JSON token for KeyElement: %s", string(trimmed[0]))
 	}
 }
 
@@ -67,36 +75,76 @@ type valueElement struct {
 	SnapshotStartSeqNo     uint64 `json:"snapshotStartSeqno"`
 }
 
-func (s *connectMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, _ string) error {
-	messages := make([]kafka.Message, 0, len(state))
+// SupportsDirtyOnlySave informs go-dcp that each vBucket is stored as an independent Connect offset key.
+func (s *connectMetadata) SupportsDirtyOnlySave() bool {
+	return true
+}
+
+func (s *connectMetadata) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		if s.writer != nil {
+			s.closeErr = s.writer.Close()
+		}
+	})
+	return s.closeErr
+}
+
+func (s *connectMetadata) marshalKey(vbID uint16) ([]byte, error) {
+	return jsoniter.Marshal([]keyElement{
+		{
+			IsString: true,
+			StrVal:   s.groupName,
+		},
+		{
+			DataVal: keyElementData{
+				Bucket:    s.bucketName,
+				Partition: strconv.Itoa(int(vbID)),
+			},
+		},
+	})
+}
+
+func (s *connectMetadata) Save(state map[uint16]*models.CheckpointDocument, dirtyOffsets map[uint16]bool, bucketUUID string) error {
+	return s.SaveContext(context.Background(), state, dirtyOffsets, bucketUUID)
+}
+
+func (s *connectMetadata) SaveContext(
+	ctx context.Context,
+	state map[uint16]*models.CheckpointDocument,
+	dirtyOffsets map[uint16]bool,
+	_ string,
+) error {
+	if s.writer == nil {
+		return errors.New("connect metadata writer is nil")
+	}
+
+	messages := make([]kafka.Message, 0, len(dirtyOffsets))
 	for vbID, document := range state {
-		if !dirtyOffsets[vbID] {
+		if !dirtyOffsets[vbID] || document == nil || document.Checkpoint == nil {
 			continue
+		}
+
+		var snapStart, snapEnd uint64
+		if document.Checkpoint.Snapshot != nil {
+			snapStart = document.Checkpoint.Snapshot.StartSeqNo
+			snapEnd = document.Checkpoint.Snapshot.EndSeqNo
 		}
 
 		value, err := jsoniter.Marshal(&valueElement{
 			VBUuid:                 document.Checkpoint.VbUUID,
 			CollectionsManifestUid: 1,
-			SnapshotEndSeqNo:       document.Checkpoint.Snapshot.EndSeqNo,
+			SnapshotEndSeqNo:       snapEnd,
 			BySeqNo:                document.Checkpoint.SeqNo,
-			SnapshotStartSeqNo:     document.Checkpoint.Snapshot.StartSeqNo,
+			SnapshotStartSeqNo:     snapStart,
 		})
 		if err != nil {
 			return err
 		}
 
-		key, err := jsoniter.Marshal([]keyElement{
-			{
-				IsString: true,
-				StrVal:   s.groupName,
-			},
-			{
-				DataVal: keyElementData{
-					Bucket:    s.bucketName,
-					Partition: strconv.Itoa(int(vbID)),
-				},
-			},
-		})
+		key, err := s.marshalKey(vbID)
 		if err != nil {
 			return err
 		}
@@ -108,131 +156,148 @@ func (s *connectMetadata) Save(state map[uint16]*models.CheckpointDocument, dirt
 		})
 	}
 
-	return s.writer.WriteMessages(context.Background(), messages...)
+	if len(messages) == 0 {
+		return nil
+	}
+
+	writeCtx, cancel := withDefaultTimeout(ctx, defaultMetadataWriteTimeout)
+	defer cancel()
+	return s.writer.WriteMessages(writeCtx, messages...)
 }
 
-func (s *connectMetadata) Load( //nolint:funlen
-	vbIDs []uint16,
+func (s *connectMetadata) SaveResetContext(
+	ctx context.Context,
+	state map[uint16]*models.CheckpointDocument,
+	dirtyOffsets map[uint16]bool,
 	bucketUUID string,
-) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
-	partitions, err := s.kafkaClient.GetPartitions(s.topic)
-	if err != nil {
-		return nil, false, err
+) error {
+	return s.SaveContext(ctx, state, dirtyOffsets, bucketUUID)
+}
+
+func (s *connectMetadata) parseConnectKey(raw []byte) (uint16, bool) {
+	var key []keyElement
+	if err := jsoniter.Unmarshal(raw, &key); err != nil {
+		logger.Log.Warn("connect metadata key unmarshal error", "error", err)
+		return 0, false
+	}
+	if len(key) == 0 || len(key)%2 != 0 {
+		logger.Log.Warn("connect metadata key does not have a non-empty even number of elements", "len", len(key))
+		return 0, false
 	}
 
-	endOffsets, err := s.kafkaClient.GetEndOffsets(s.topic, partitions)
-	if err != nil {
-		return nil, false, err
-	}
-
-	ch := make(chan kafka.Message)
-	wg := &sync.WaitGroup{}
-	wg.Add(len(endOffsets))
-
-	for _, endOffset := range endOffsets {
-		consumer := s.kafkaClient.Consumer(s.topic, endOffset.Partition, endOffset.FirstOffset)
-
-		if endOffset.FirstOffset == -1 && endOffset.LastOffset == 0 {
-			wg.Done()
+	for i := 0; i < len(key); i += 2 {
+		if !key[i].IsString {
+			logger.Log.Warn("connect metadata key index need to be string", "index", i)
+			continue
+		}
+		if key[i+1].IsString {
+			logger.Log.Warn("connect metadata key index does not need to be string", "index", i+1)
+			continue
+		}
+		if key[i].StrVal != s.groupName || key[i+1].DataVal.Bucket != s.bucketName {
 			continue
 		}
 
-		go func(consumer *kafka.Reader, lastOffset int64) {
-			for {
-				m, err := consumer.ReadMessage(context.Background())
-				if err != nil {
-					break
-				}
-
-				ch <- m
-				if m.Offset+1 >= lastOffset {
-					break
-				}
-			}
-
-			if err := consumer.Close(); err != nil {
-				logger.Log.Error("failed to close consumer", "error", err)
-			}
-
-			wg.Done()
-		}(consumer, endOffset.LastOffset)
+		vbID64, err := strconv.ParseUint(key[i+1].DataVal.Partition, 10, 16)
+		if err != nil {
+			logger.Log.Warn("connect metadata key partition parse error", "partition", key[i+1].DataVal.Partition, "error", err)
+			return 0, false
+		}
+		return uint16(vbID64), true
 	}
 
-	state := wrapper.CreateConcurrentSwissMap[uint16, *models.CheckpointDocument](1024)
-	exist := false
+	return 0, false
+}
 
-	go func() {
-		for m := range ch {
-			var key []keyElement
-			var value valueElement
-			var doc *models.CheckpointDocument
-			var vbID uint16
+func (s *connectMetadata) Load(
+	vbIDs []uint16,
+	bucketUUID string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	return s.LoadContext(context.Background(), vbIDs, bucketUUID)
+}
 
-			err := jsoniter.Unmarshal(m.Key, &key)
-			if err != nil {
-				logger.Log.Warn("connect metadata key unmarshall error", "error", err)
-			}
+func (s *connectMetadata) LoadContext(
+	ctx context.Context,
+	vbIDs []uint16,
+	bucketUUID string,
+) (*wrapper.ConcurrentSwissMap[uint16, *models.CheckpointDocument], bool, error) {
+	if len(vbIDs) == 0 {
+		state, exist := buildLoadedState(nil, bucketUUID, nil)
+		return state, exist, nil
+	}
+	requested := buildRequestedSet(vbIDs)
+	loaded := make(map[uint16]loadedCheckpointEntry, len(requested))
 
-			err = jsoniter.Unmarshal(m.Value, &value)
-			if err != nil {
-				logger.Log.Warn("connect metadata value unmarshall error", "error", err)
-			}
-
-			if len(key)%2 != 0 {
-				logger.Log.Warn("connect metadata key does not have an even number of elements")
-			}
-
-			for i := 0; i < len(key); i += 2 {
-				if !key[i].IsString {
-					logger.Log.Warn("connect metadata key index need to be string", "index", i)
-					continue
-				}
-
-				if key[i+1].IsString {
-					logger.Log.Warn("connect metadata key index does not need to be string", "index", i)
-					continue
-				}
-
-				if key[i].StrVal == s.groupName {
-					var errParse error
-					vbID64, errParse := strconv.ParseUint(key[i+1].DataVal.Partition, 10, 16)
-					if errParse != nil {
-						logger.Log.Error("connect metadata key partition parse error", "error", errParse)
-						panic(errParse)
-					}
-					vbID = uint16(vbID64)
-					doc = NewCheckpointDocumentFromValueElement(&value, bucketUUID)
-					break
-				}
-			}
-
-			if doc == nil {
-				doc = models.NewEmptyCheckpointDocument(bucketUUID)
-			} else {
-				exist = true
-			}
-
-			state.Store(vbID, doc)
-		}
-	}()
-
-	wg.Wait()
-
-	for _, vbID := range vbIDs {
-		_, ok := state.Load(vbID)
-		if !ok {
-			state.Store(vbID, models.NewEmptyCheckpointDocument(bucketUUID))
+	newReader := s.readerFactory
+	if newReader == nil {
+		newReader = func(topic string, partition int, startOffset int64) topicMessageReader {
+			return s.kafkaClient.Consumer(topic, partition, startOffset)
 		}
 	}
 
+	err := readTopicMessages(ctx, s.kafkaClient, newReader, s.topic, func(m kafka.Message) {
+		vbID, matched := s.parseConnectKey(m.Key)
+		if !matched {
+			return
+		}
+		if _, want := requested[vbID]; !want {
+			return
+		}
+		if len(m.Value) == 0 {
+			recordCheckpointEntry(loaded, vbID, m, nil, true)
+			return
+		}
+
+		var value *valueElement
+		if uErr := jsoniter.Unmarshal(m.Value, &value); uErr != nil || value == nil {
+			logger.Log.Warn("connect metadata value unmarshal error", "vbID", vbID, "error", uErr)
+			recordCheckpointEntry(loaded, vbID, m, newCorruptedCheckpoint(bucketUUID), false)
+			return
+		}
+		recordCheckpointEntry(loaded, vbID, m, NewCheckpointDocumentFromValueElement(value, bucketUUID), false)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	state, exist := buildLoadedState(vbIDs, bucketUUID, loaded)
 	return state, exist, nil
 }
 
-func (s *connectMetadata) Clear(_ []uint16) error {
-	return nil
+func (s *connectMetadata) Clear(vbIDs []uint16) error {
+	return s.ClearContext(context.Background(), vbIDs)
+}
+
+func (s *connectMetadata) ClearContext(ctx context.Context, vbIDs []uint16) error {
+	if len(vbIDs) == 0 {
+		return nil
+	}
+	if s.writer == nil {
+		return errors.New("connect metadata writer is nil")
+	}
+
+	messages := make([]kafka.Message, 0, len(vbIDs))
+	for _, vbID := range vbIDs {
+		key, err := s.marshalKey(vbID)
+		if err != nil {
+			return err
+		}
+		messages = append(messages, kafka.Message{
+			Topic: s.topic,
+			Key:   key,
+			Value: nil,
+		})
+	}
+
+	writeCtx, cancel := withDefaultTimeout(ctx, defaultMetadataWriteTimeout)
+	defer cancel()
+	return s.writer.WriteMessages(writeCtx, messages...)
 }
 
 func NewCheckpointDocumentFromValueElement(el *valueElement, bucketUUID string) *models.CheckpointDocument {
+	if el == nil {
+		return models.NewEmptyCheckpointDocument(bucketUUID)
+	}
 	return &models.CheckpointDocument{
 		Checkpoint: &models.CheckpointDocumentCheckpoint{
 			VbUUID: el.VBUuid,
@@ -246,6 +311,34 @@ func NewCheckpointDocumentFromValueElement(el *valueElement, bucketUUID string) 
 	}
 }
 
+// NewConnectMetadataWithConfig initializes a Kafka Connect offset metadata store
+// with an optional metadata.config["topic"] override (defaults to "connect-offsets").
+func NewConnectMetadataWithConfig(
+	kafkaClient gKafka.Client,
+	metadataConfig map[string]string,
+	groupName string,
+	bucketName string,
+) (metadata.Metadata, error) {
+	if kafkaClient == nil {
+		return nil, errors.New("kafka client cannot be nil")
+	}
+	topic := defaultConnectMetadataTopic
+	if rawTopic, ok := metadataConfig["topic"]; ok {
+		trimmed := strings.TrimSpace(rawTopic)
+		if trimmed == "" {
+			return nil, errors.New("connect metadata topic cannot be empty")
+		}
+		topic = trimmed
+	}
+	return &connectMetadata{
+		kafkaClient: kafkaClient,
+		writer:      newKeyAffineWriter(kafkaClient),
+		topic:       topic,
+		groupName:   groupName,
+		bucketName:  bucketName,
+	}, nil
+}
+
 func NewConnectMetadata(
 	kafkaClient gKafka.Client,
 	groupName string,
@@ -253,8 +346,8 @@ func NewConnectMetadata(
 ) metadata.Metadata {
 	return &connectMetadata{
 		kafkaClient: kafkaClient,
-		writer:      kafkaClient.Producer(nil),
-		topic:       "connect-offsets",
+		writer:      newKeyAffineWriter(kafkaClient),
+		topic:       defaultConnectMetadataTopic,
 		groupName:   groupName,
 		bucketName:  bucketName,
 	}

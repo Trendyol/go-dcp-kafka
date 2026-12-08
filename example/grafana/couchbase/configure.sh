@@ -1,29 +1,41 @@
 #!/bin/bash
 
-# Start Couchbase server in background
+set -m
+set -euo pipefail
+
+CB_USERNAME="${CB_USERNAME:-user}"
+CB_PASSWORD="${CB_PASSWORD:-password}"
+
+rm -f /tmp/cb-ready
+
 /entrypoint.sh couchbase-server &
 
-# Wait for Couchbase to start
-sleep 10
+until curl --silent --fail --max-time 5 http://127.0.0.1:8091/pools > /dev/null; do
+  sleep 1
+done
 
-# Setup cluster
-couchbase-cli cluster-init -c 127.0.0.1:8091 \
-  --cluster-username user \
-  --cluster-password password \
-  --services data,index,query,fts,eventing,analytics \
-  --cluster-ramsize 1024 \
-  --cluster-index-ramsize 256 \
-  --cluster-fts-ramsize 256 \
-  --cluster-eventing-ramsize 256 \
-  --cluster-analytics-ramsize 1024
+for _ in $(seq 1 15); do
+  if couchbase-cli cluster-init -c 127.0.0.1:8091 \
+    --cluster-name Cluster \
+    --cluster-username "$CB_USERNAME" \
+    --cluster-password "$CB_PASSWORD" \
+    --services data \
+    --cluster-ramsize 512; then
+    break
+  fi
+  sleep 2
+done
 
-# Create a bucket
 couchbase-cli bucket-create -c 127.0.0.1:8091 \
-  --username user \
-  --password password \
-  --bucket dcp-test \
-  --bucket-type couchbase \
-  --bucket-ramsize 256
+  --username "$CB_USERNAME" --password "$CB_PASSWORD" \
+  --bucket dcp-test --bucket-type couchbase --bucket-ramsize 256 \
+  --bucket-replica 0 --wait
 
-# Keep the container running
-tail -f /dev/null
+couchbase-cli bucket-create -c 127.0.0.1:8091 \
+  --username "$CB_USERNAME" --password "$CB_PASSWORD" \
+  --bucket checkpoint --bucket-type couchbase --bucket-ramsize 128 \
+  --bucket-replica 0 --wait
+
+touch /tmp/cb-ready
+
+fg 1

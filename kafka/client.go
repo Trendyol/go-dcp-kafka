@@ -2,24 +2,25 @@ package kafka
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"math"
 	"net"
-	"os"
+	"strconv"
+	"strings"
 	"time"
-
-	"github.com/segmentio/kafka-go/sasl"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	"github.com/Trendyol/go-dcp/logger"
 	"github.com/segmentio/kafka-go"
-	"github.com/segmentio/kafka-go/sasl/scram"
 )
 
-const cleanupPolicyConfigName = "cleanup.policy"
+const (
+	cleanupPolicyConfigName = "cleanup.policy"
+	defaultAdminTimeout     = 30 * time.Second
+	defaultDialTimeout      = 10 * time.Second
+	defaultConsumerMaxWait  = time.Second
+)
 
 type Client interface {
 	GetEndOffsets(topic string, partitions []int) ([]kafka.PartitionOffsets, error)
@@ -31,6 +32,13 @@ type Client interface {
 	CheckTopics(topics []string) error
 }
 
+// ContextClient may be implemented by Client instances to honor caller context
+// cancellation on metadata lookup calls.
+type ContextClient interface {
+	GetEndOffsetsContext(ctx context.Context, topic string, partitions []int) ([]kafka.PartitionOffsets, error)
+	GetPartitionsContext(ctx context.Context, topic string) ([]int, error)
+}
+
 type client struct {
 	addr        net.Addr
 	kafkaClient *kafka.Client
@@ -39,96 +47,158 @@ type client struct {
 	dialer      *kafka.Dialer
 }
 
-type tlsContent struct {
-	config *tls.Config
-	sasl   sasl.Mechanism
+func (c *client) adminTimeout() time.Duration {
+	if c == nil || c.config == nil {
+		return defaultAdminTimeout
+	}
+	timeout := max(c.config.Kafka.ReadTimeout, c.config.Kafka.WriteTimeout)
+	if timeout <= 0 {
+		return defaultAdminTimeout
+	}
+	return timeout
 }
 
-func newTLSContent(
-	scramUsername,
-	scramPassword,
-	rootCAPath,
-	interCAPath,
-	rootCA,
-	interCA string,
-) (*tlsContent, error) {
-	mechanism, err := scram.Mechanism(scram.SHA512, scramUsername, scramPassword)
-	if err != nil {
-		return nil, err
+func (c *client) adminContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
 	}
-
-	certCount := 0
-	caCertPool := x509.NewCertPool()
-
-	if rootCAPath != "" {
-		caCert, err := os.ReadFile(os.ExpandEnv(rootCAPath))
-		if err != nil {
-			logger.Log.Error("an error occurred while reading ca.pem file", "error", err)
-			return nil, err
-		}
-		caCertPool.AppendCertsFromPEM(caCert)
-		certCount++
+	if _, hasDeadline := parent.Deadline(); hasDeadline {
+		return parent, func() {}
 	}
+	return context.WithTimeout(parent, c.adminTimeout())
+}
 
-	if interCAPath != "" {
-		intCert, err := os.ReadFile(os.ExpandEnv(interCAPath))
-		if err != nil {
-			logger.Log.Error("an error occurred while reading int.pem file", "error", err)
-			return nil, err
-		}
-		caCertPool.AppendCertsFromPEM(intCert)
-		certCount++
+func (c *client) Close() error {
+	if c == nil {
+		return nil
 	}
-
-	if rootCA != "" {
-		caCertPool.AppendCertsFromPEM([]byte(rootCA))
-		certCount++
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
 	}
-
-	if interCA != "" {
-		caCertPool.AppendCertsFromPEM([]byte(interCA))
-		certCount++
-	}
-
-	if certCount == 0 {
-		err := errors.New("certPool is empty")
-		logger.Log.Error("an error occurred while creating tls content", "error", err)
-		return nil, err
-	}
-
-	return &tlsContent{
-		config: &tls.Config{
-			RootCAs:    caCertPool,
-			MinVersion: tls.VersionTLS12,
-		},
-		sasl: mechanism,
-	}, nil
+	return nil
 }
 
 func (c *client) GetEndOffsets(topic string, partitions []int) ([]kafka.PartitionOffsets, error) {
-	offsetRequests := make([]kafka.OffsetRequest, 0, len(partitions))
+	return c.GetEndOffsetsContext(context.Background(), topic, partitions)
+}
+
+func isTransientPartitionOffsetError(err error) bool {
+	return errors.Is(err, kafka.NotLeaderForPartition) ||
+		errors.Is(err, kafka.LeaderNotAvailable) ||
+		errors.Is(err, kafka.Unknown)
+}
+
+func (c *client) listPartitionOffsetsOnce(
+	reqCtx context.Context,
+	topic string,
+	partitions []int,
+) ([]kafka.PartitionOffsets, error) {
+	firstReqs := make([]kafka.OffsetRequest, 0, len(partitions))
+	lastReqs := make([]kafka.OffsetRequest, 0, len(partitions))
 	for _, partition := range partitions {
-		offsetRequests = append(offsetRequests, kafka.LastOffsetOf(partition))
+		firstReqs = append(firstReqs, kafka.FirstOffsetOf(partition))
+		lastReqs = append(lastReqs, kafka.LastOffsetOf(partition))
 	}
 
-	request := &kafka.ListOffsetsRequest{
-		Addr: c.addr,
-		Topics: map[string][]kafka.OffsetRequest{
-			topic: offsetRequests,
-		},
+	firstResp, err := c.kafkaClient.ListOffsets(reqCtx, &kafka.ListOffsetsRequest{
+		Addr:           c.addr,
+		Topics:         map[string][]kafka.OffsetRequest{topic: firstReqs},
 		IsolationLevel: kafka.ReadUncommitted,
-	}
-
-	response, err := c.kafkaClient.ListOffsets(context.Background(), request)
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	return response.Topics[topic], nil
+	firstByPart := make(map[int]int64, len(partitions))
+	for _, po := range firstResp.Topics[topic] {
+		if po.Error != nil {
+			return nil, fmt.Errorf("topic=%s partition=%d: %w", topic, po.Partition, po.Error)
+		}
+		// In kafka-go ListOffsets v1+, brokers return Timestamp=-1 (which matches
+		// kafka.LastOffset), causing FirstOffsetOf results to land in po.LastOffset.
+		if po.LastOffset >= 0 {
+			firstByPart[po.Partition] = po.LastOffset
+		} else {
+			firstByPart[po.Partition] = po.FirstOffset
+		}
+	}
+
+	lastResp, err := c.kafkaClient.ListOffsets(reqCtx, &kafka.ListOffsetsRequest{
+		Addr:           c.addr,
+		Topics:         map[string][]kafka.OffsetRequest{topic: lastReqs},
+		IsolationLevel: kafka.ReadUncommitted,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	offsets := make([]kafka.PartitionOffsets, 0, len(lastResp.Topics[topic]))
+	for _, po := range lastResp.Topics[topic] {
+		if po.Error != nil {
+			return nil, fmt.Errorf("topic=%s partition=%d: %w", topic, po.Partition, po.Error)
+		}
+		if first, ok := firstByPart[po.Partition]; ok {
+			po.FirstOffset = first
+		}
+		offsets = append(offsets, po)
+	}
+
+	return offsets, nil
+}
+
+func (c *client) GetEndOffsetsContext(ctx context.Context, topic string, partitions []int) ([]kafka.PartitionOffsets, error) {
+	if len(partitions) == 0 {
+		return nil, nil
+	}
+
+	reqCtx, cancel := c.adminContext(ctx)
+	defer cancel()
+
+	// Retry brief leader-election / KRaft partition log initialization windows.
+	const maxAttempts = 10
+	backoff := 50 * time.Millisecond
+	var lastErr error
+	for attempt := range maxAttempts {
+		offsets, err := c.listPartitionOffsetsOnce(reqCtx, topic, partitions)
+		if err == nil {
+			return offsets, nil
+		}
+		if !isTransientPartitionOffsetError(err) || attempt == maxAttempts-1 {
+			return nil, err
+		}
+		lastErr = err
+		timer := time.NewTimer(backoff)
+		select {
+		case <-reqCtx.Done():
+			timer.Stop()
+			return nil, reqCtx.Err()
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, 300*time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+func parseCleanupPolicy(value string) (hasCompact, hasDelete bool) {
+	for token := range strings.SplitSeq(value, ",") {
+		switch strings.TrimSpace(token) {
+		case "compact":
+			hasCompact = true
+		case "delete":
+			hasDelete = true
+		}
+	}
+	return hasCompact, hasDelete
 }
 
 func (c *client) CheckTopicIsCompacted(topic string) error {
-	response, err := c.kafkaClient.DescribeConfigs(context.Background(), &kafka.DescribeConfigsRequest{
+	if strings.TrimSpace(topic) == "" {
+		return errors.New("topic is empty")
+	}
+	reqCtx, cancel := c.adminContext(context.Background())
+	defer cancel()
+
+	response, err := c.kafkaClient.DescribeConfigs(reqCtx, &kafka.DescribeConfigsRequest{
 		Addr: c.addr,
 		Resources: []kafka.DescribeConfigRequestResource{
 			{
@@ -145,24 +215,44 @@ func (c *client) CheckTopicIsCompacted(topic string) error {
 	}
 
 	for _, resource := range response.Resources {
+		if resource.ResourceType != int8(kafka.ResourceTypeTopic) || resource.ResourceName != topic {
+			continue
+		}
 		if resource.Error != nil {
 			return resource.Error
 		}
-
-		if resource.ResourceType == int8(kafka.ResourceTypeTopic) {
-			for _, entity := range resource.ConfigEntries {
-				if entity.ConfigName == cleanupPolicyConfigName && entity.ConfigValue == "compact" {
+		for _, entity := range resource.ConfigEntries {
+			if entity.ConfigName == cleanupPolicyConfigName {
+				hasCompact, hasDelete := parseCleanupPolicy(entity.ConfigValue)
+				if hasCompact {
+					if hasDelete {
+						logger.Log.Warn(
+							"metadata topic has both compact and delete policies; verify retention will not drop idle checkpoints",
+							"topic", topic,
+							"cleanupPolicy", entity.ConfigValue,
+						)
+					}
 					return nil
 				}
 			}
 		}
 	}
 
-	return errors.New("topic is not compacted")
+	return fmt.Errorf("topic %q is not compacted", topic)
 }
 
 func (c *client) GetPartitions(topic string) ([]int, error) {
-	response, err := c.kafkaClient.Metadata(context.Background(), &kafka.MetadataRequest{
+	return c.GetPartitionsContext(context.Background(), topic)
+}
+
+func (c *client) GetPartitionsContext(ctx context.Context, topic string) ([]int, error) {
+	if strings.TrimSpace(topic) == "" {
+		return nil, errors.New("topic is empty")
+	}
+	reqCtx, cancel := c.adminContext(ctx)
+	defer cancel()
+
+	response, err := c.kafkaClient.Metadata(reqCtx, &kafka.MetadataRequest{
 		Topics: []string{topic},
 		Addr:   c.addr,
 	})
@@ -170,31 +260,73 @@ func (c *client) GetPartitions(topic string) ([]int, error) {
 		return nil, err
 	}
 
-	var partitions []int
-
 	for _, responseTopic := range response.Topics {
-		if responseTopic.Name == topic {
-			for _, partition := range responseTopic.Partitions {
-				partitions = append(partitions, partition.ID)
-			}
+		if responseTopic.Name != topic {
+			continue
 		}
+		if responseTopic.Error != nil {
+			return nil, fmt.Errorf("topic=%s: %w", topic, responseTopic.Error)
+		}
+		partitions := make([]int, 0, len(responseTopic.Partitions))
+		for _, partition := range responseTopic.Partitions {
+			partitions = append(partitions, partition.ID)
+		}
+		return partitions, nil
 	}
 
-	return partitions, nil
+	return nil, fmt.Errorf("topic=%s: %w", topic, kafka.UnknownTopicOrPartition)
+}
+
+func deduplicateTopics(topics []string) ([]string, error) {
+	if len(topics) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(topics))
+	unique := make([]string, 0, len(topics))
+	for _, topic := range topics {
+		if strings.TrimSpace(topic) == "" {
+			return nil, errors.New("topic name cannot be empty")
+		}
+		if _, ok := seen[topic]; ok {
+			continue
+		}
+		seen[topic] = struct{}{}
+		unique = append(unique, topic)
+	}
+	return unique, nil
 }
 
 func (c *client) CheckTopics(topics []string) error {
-	response, err := c.kafkaClient.Metadata(context.Background(), &kafka.MetadataRequest{
-		Topics: topics,
+	unique, err := deduplicateTopics(topics)
+	if err != nil {
+		return err
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+
+	reqCtx, cancel := c.adminContext(context.Background())
+	defer cancel()
+
+	response, err := c.kafkaClient.Metadata(reqCtx, &kafka.MetadataRequest{
+		Topics: unique,
 		Addr:   c.addr,
 	})
 	if err != nil {
 		return err
 	}
 
+	found := make(map[string]error, len(response.Topics))
 	for _, responseTopic := range response.Topics {
-		if responseTopic.Error != nil {
-			return fmt.Errorf("topic=%s, err=%v", responseTopic.Name, responseTopic.Error)
+		found[responseTopic.Name] = responseTopic.Error
+	}
+	for _, topic := range unique {
+		topicErr, ok := found[topic]
+		if !ok {
+			return fmt.Errorf("topic=%s, err=%w", topic, kafka.UnknownTopicOrPartition)
+		}
+		if topicErr != nil {
+			return fmt.Errorf("topic=%s, err=%w", topic, topicErr)
 		}
 	}
 
@@ -225,17 +357,39 @@ func (c *client) Consumer(topic string, partition int, startOffset int64) *kafka
 		Topic:       topic,
 		Partition:   partition,
 		StartOffset: startOffset,
+		MaxWait:     defaultConsumerMaxWait,
 	}
 
 	if c.dialer != nil {
 		readerConfig.Dialer = c.dialer
 	}
 
-	return kafka.NewReader(readerConfig)
+	r := kafka.NewReader(readerConfig)
+	// segmentio/kafka-go ignores ReaderConfig.StartOffset for non-group partition readers.
+	if startOffset != kafka.FirstOffset {
+		_ = r.SetOffset(startOffset)
+	}
+	return r
 }
 
 func (c *client) CreateCompactedTopic(topic string, partition int, replicationFactor int) error {
-	response, err := c.kafkaClient.CreateTopics(context.Background(), &kafka.CreateTopicsRequest{
+	if strings.TrimSpace(topic) == "" {
+		return errors.New("topic is empty")
+	}
+	if partition <= 0 {
+		return fmt.Errorf("partition must be positive (got %d)", partition)
+	}
+	if replicationFactor <= 0 {
+		return fmt.Errorf("replicationFactor must be positive (got %d)", replicationFactor)
+	}
+
+	minInsyncReplicas := min(2, replicationFactor)
+
+	reqCtx, cancel := c.adminContext(context.Background())
+	defer cancel()
+
+	response, err := c.kafkaClient.CreateTopics(reqCtx, &kafka.CreateTopicsRequest{
+		Addr: c.addr,
 		Topics: []kafka.TopicConfig{
 			{
 				Topic:             topic,
@@ -246,7 +400,7 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 					ConfigValue: "compact",
 				}, {
 					ConfigName:  "min.insync.replicas",
-					ConfigValue: "2",
+					ConfigValue: strconv.Itoa(minInsyncReplicas),
 				}, {
 					ConfigName:  "retention.ms",
 					ConfigValue: "86400000",
@@ -267,56 +421,84 @@ func (c *client) CreateCompactedTopic(topic string, partition int, replicationFa
 		return err
 	}
 
-	for _, topicError := range response.Errors {
+	for topicName, topicError := range response.Errors {
 		if topicError != nil {
-			return topicError
+			return fmt.Errorf("topic=%s: %w", topicName, topicError)
 		}
 	}
 
 	return nil
 }
 
-func NewClient(config *config.Connector) Client {
-	addr := kafka.TCP(config.Kafka.Brokers...)
+// NewClientWithError creates a Kafka client and returns any configuration or TLS setup error
+// instead of panicking.
+func NewClientWithError(cfg *config.Connector) (Client, error) {
+	if cfg == nil {
+		return nil, errors.New("kafka client config cannot be nil")
+	}
+	if len(cfg.Kafka.Brokers) == 0 {
+		return nil, errors.New("kafka brokers cannot be empty")
+	}
+
+	clonedCfg := cfg.Clone()
+	addr := kafka.TCP(clonedCfg.Kafka.Brokers...)
+
+	timeout := max(clonedCfg.Kafka.ReadTimeout, clonedCfg.Kafka.WriteTimeout)
+	if timeout <= 0 {
+		timeout = defaultAdminTimeout
+	}
 
 	newClient := &client{
 		addr: addr,
 		kafkaClient: &kafka.Client{
-			Addr: addr,
+			Addr:    addr,
+			Timeout: timeout,
 		},
-		config: config,
+		config: clonedCfg,
+		transport: &kafka.Transport{
+			MetadataTTL:    clonedCfg.Kafka.MetadataTTL,
+			MetadataTopics: clonedCfg.Kafka.MetadataTopics,
+			ClientID:       clonedCfg.Kafka.ClientID,
+		},
 	}
 
-	newClient.transport = &kafka.Transport{
-		MetadataTTL:    config.Kafka.MetadataTTL,
-		MetadataTopics: config.Kafka.MetadataTopics,
-		ClientID:       config.Kafka.ClientID,
+	if !clonedCfg.Kafka.SecureConnection {
+		if clonedCfg.Kafka.ScramUsername != "" || clonedCfg.Kafka.ScramPassword != "" ||
+			strings.TrimSpace(clonedCfg.Kafka.ScramAlgorithm) != "" ||
+			clonedCfg.Kafka.RootCA != "" || clonedCfg.Kafka.RootCAPath != "" ||
+			clonedCfg.Kafka.InterCA != "" || clonedCfg.Kafka.InterCAPath != "" ||
+			(clonedCfg.Kafka.TLS != nil && (clonedCfg.Kafka.TLS.SkipVerify ||
+				len(clonedCfg.Kafka.TLS.Cert) > 0 || len(clonedCfg.Kafka.TLS.Key) > 0)) {
+			return nil, errors.New("kafka: TLS, CA, and SCRAM settings require secureConnection=true")
+		}
 	}
 
-	if config.Kafka.SecureConnection {
-		tlsContent, err := newTLSContent(
-			config.Kafka.ScramUsername,
-			config.Kafka.ScramPassword,
-			config.Kafka.RootCAPath,
-			config.Kafka.InterCAPath,
-			config.Kafka.RootCA,
-			config.Kafka.InterCA,
-		)
+	if clonedCfg.Kafka.SecureConnection {
+		tlsCfg, err := newTLSContentFromConfig(clonedCfg.Kafka)
 		if err != nil {
-			logger.Log.Error("error while creating new tls content", "error", err)
-			panic(err)
+			return nil, err
 		}
 
-		newClient.transport.TLS = tlsContent.config
-		newClient.transport.SASL = tlsContent.sasl
+		newClient.transport.TLS = tlsCfg.config
+		newClient.transport.SASL = tlsCfg.sasl
 
 		newClient.dialer = &kafka.Dialer{
-			Timeout:       10 * time.Second,
+			Timeout:       defaultDialTimeout,
 			DualStack:     true,
-			TLS:           tlsContent.config,
-			SASLMechanism: tlsContent.sasl,
+			TLS:           tlsCfg.config,
+			SASLMechanism: tlsCfg.sasl,
 		}
 	}
+
 	newClient.kafkaClient.Transport = newClient.transport
-	return newClient
+	return newClient, nil
+}
+
+func NewClient(cfg *config.Connector) Client {
+	c, err := NewClientWithError(cfg)
+	if err != nil {
+		logger.Log.Error("error while creating kafka client", "error", err)
+		panic(err)
+	}
+	return c
 }

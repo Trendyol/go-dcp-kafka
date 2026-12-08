@@ -2,74 +2,86 @@ package main
 
 import (
 	"fmt"
+	"log"
+	"time"
+
 	dcpkafka "github.com/Trendyol/go-dcp-kafka"
 	"github.com/Trendyol/go-dcp-kafka/couchbase"
 	"github.com/Trendyol/go-dcp-kafka/kafka/message"
 	"github.com/couchbase/gocb/v2"
-	"log"
-	"time"
 )
 
 func mapper(event couchbase.Event) []message.KafkaMessage {
-	log.Println("Captured: ", string(event.Key))
+	if !event.IsMutated {
+		return nil
+	}
+	log.Println("Captured:", string(event.Key))
 	return []message.KafkaMessage{
 		{
-			Headers: nil,
-			Key:     event.Key,
-			Value:   event.Value,
+			Key:   event.Key,
+			Value: event.Value,
 		},
 	}
 }
 
 func main() {
-	time.Sleep(15 * time.Second) //wait for couchbase container initialize
-
-	go seedCouchbaseBucket()
+	stopCh := make(chan struct{})
+	go seedCouchbaseBucket(stopCh)
 
 	connector, err := dcpkafka.NewConnectorBuilder("config.yml").
 		SetMapper(mapper).
 		Build()
-
 	if err != nil {
+		close(stopCh)
 		panic(err)
 	}
 
-	defer connector.Close()
+	defer func() {
+		close(stopCh)
+		connector.Close()
+	}()
 	connector.Start()
 }
 
-func seedCouchbaseBucket() {
+func seedCouchbaseBucket(stopCh <-chan struct{}) {
 	cluster, err := gocb.Connect("couchbase://couchbase", gocb.ClusterOptions{
 		Username: "user",
 		Password: "password",
 	})
 	if err != nil {
-		log.Fatal(err)
+		log.Println("Failed to connect to Couchbase:", err)
+		return
 	}
+	defer func() { _ = cluster.Close(nil) }()
 
 	bucket := cluster.Bucket("dcp-test")
-	err = bucket.WaitUntilReady(5*time.Second, nil)
-	if err != nil {
-		log.Fatal(err)
+	if err := bucket.WaitUntilReady(30*time.Second, nil); err != nil {
+		log.Println("Couchbase bucket not ready:", err)
+		return
 	}
 
 	collection := bucket.DefaultCollection()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 
 	counter := 0
 	for {
-		counter++
-		documentID := fmt.Sprintf("doc-%d", counter)
-		document := map[string]interface{}{
-			"counter": counter,
-			"message": "Hello Couchbase",
-			"time":    time.Now().Format(time.RFC3339),
+		select {
+		case <-stopCh:
+			return
+		case <-ticker.C:
+			counter++
+			documentID := fmt.Sprintf("doc-%d", counter)
+			document := map[string]any{
+				"counter": counter,
+				"message": "Hello Couchbase",
+				"time":    time.Now().Format(time.RFC3339),
+			}
+			if _, err := collection.Upsert(documentID, document, nil); err != nil {
+				log.Println("Error inserting document:", err)
+			} else {
+				log.Println("Inserted document:", documentID)
+			}
 		}
-		_, err := collection.Upsert(documentID, document, nil)
-		if err != nil {
-			log.Println("Error inserting document:", err)
-		} else {
-			log.Println("Inserted document:", documentID)
-		}
-		time.Sleep(1 * time.Second)
 	}
 }

@@ -3,8 +3,8 @@ module github.com/Trendyol/go-dcp-kafka
 go 1.26.0
 
 require (
-	github.com/Trendyol/go-dcp v1.4.1
-	github.com/couchbase/gocbcore/v10 v10.10.0
+	github.com/Trendyol/go-dcp v1.4.3
+	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/json-iterator/go v1.1.12
 	github.com/prometheus/client_golang v1.25.0
 	github.com/segmentio/kafka-go v0.4.51
