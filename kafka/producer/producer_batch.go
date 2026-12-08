@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net"
 	"os"
 	"sync"
@@ -19,7 +20,17 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-const defaultShutdownDrainTimeout = 15 * time.Second
+const (
+	defaultShutdownDrainTimeout = 15 * time.Second
+
+	// recordBatchV2HeaderBytes is the fixed Kafka RecordBatch v2 envelope header size
+	// (baseOffset through numRecords).
+	recordBatchV2HeaderBytes int64 = 61
+	// maxVarInt64Bytes is the maximum zigzag varint width for timestampDelta (int64).
+	maxVarInt64Bytes int64 = 10
+	// maxVarInt32Bytes is the maximum zigzag varint width for offsetDelta (int32).
+	maxVarInt32Bytes int64 = 5
+)
 
 var errShutdownCanceled = fmt.Errorf("kafka produce canceled during shutdown: %w", context.Canceled)
 
@@ -570,7 +581,7 @@ func (b *Batch) wouldExceedLimit(addCount int, addBytes int64) bool {
 	if b.batchLimit > 0 && len(b.messages)+addCount > b.batchLimit {
 		return true
 	}
-	if b.batchBytes > 0 && b.currentMessageBytes+addBytes > b.batchBytes {
+	if b.batchBytes > 0 && nextBatchBytes(b.currentMessageBytes, addBytes) > b.batchBytes {
 		return true
 	}
 	return false
@@ -593,7 +604,7 @@ func (b *Batch) slotWouldExceedLimit(slot *batchSlot, addBytes int64) bool {
 	if b.batchLimit > 0 && len(slot.messages)+1 > b.batchLimit {
 		return true
 	}
-	if b.batchBytes > 0 && slot.byteSize+addBytes > b.batchBytes {
+	if b.batchBytes > 0 && nextBatchBytes(slot.byteSize, addBytes) > b.batchBytes {
 		return true
 	}
 	return false
@@ -637,7 +648,7 @@ func (b *Batch) AddMessages(ctx *models.ListenerContext, messages []kafka.Messag
 		}
 
 		b.messages = append(b.messages, msg)
-		b.currentMessageBytes += msgBytes
+		b.currentMessageBytes = nextBatchBytes(b.currentMessageBytes, msgBytes)
 		if !eventTime.IsZero() {
 			b.latestEventTime = eventTime
 		}
@@ -740,7 +751,7 @@ func (b *Batch) chunkWouldExceedLimit(chunkLen int, chunkBytes, addBytes int64) 
 	if b.batchLimit > 0 && chunkLen+1 > b.batchLimit {
 		return true
 	}
-	return b.batchBytes > 0 && chunkBytes+addBytes > b.batchBytes
+	return b.batchBytes > 0 && nextBatchBytes(chunkBytes, addBytes) > b.batchBytes
 }
 
 func (b *Batch) executeSyncChunk(chunk []kafka.Message, chunkBytes int64, latestTime time.Time) bool {
@@ -800,7 +811,7 @@ func (b *Batch) processBatchSync(
 				return
 			}
 			chunk = append(chunk, msg)
-			chunkBytes += msgBytes
+			chunkBytes = nextBatchBytes(chunkBytes, msgBytes)
 			if !evTime.IsZero() {
 				latestTime = evTime
 			}
@@ -911,6 +922,133 @@ func countTopics(msgs []kafka.Message) map[string]int64 {
 	return counts
 }
 
+type pendingChunk struct {
+	msgs  []kafka.Message
+	bytes int64
+}
+
+func appendSplitChunks(stack []pendingChunk, msgs []kafka.Message) []pendingChunk {
+	mid := len(msgs) / 2
+	left := msgs[:mid]
+	right := msgs[mid:]
+	logger.Log.Warn(
+		"splitting batch after broker message size too large error",
+		"messages", len(msgs),
+		"left", len(left),
+		"right", len(right),
+	)
+	// Push right first so left is popped and sent first, preserving message order.
+	return append(stack,
+		pendingChunk{msgs: right, bytes: totalSizeOfMessages(right)},
+		pendingChunk{msgs: left, bytes: totalSizeOfMessages(left)},
+	)
+}
+
+func (b *Batch) finalizeMessageOutcome(ctx context.Context, msg kafka.Message, err error) {
+	if err == nil {
+		b.recordTopicOutcome(msg.Topic, true)
+		if b.sinkResponseHandler != nil {
+			b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
+				Context: ctx,
+				Message: convertKafkaMessage(msg),
+				Err:     nil,
+			})
+		}
+		return
+	}
+	b.recordTopicOutcome(msg.Topic, false)
+	if b.sinkResponseHandler != nil {
+		b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
+			Context: ctx,
+			Message: convertKafkaMessage(msg),
+			Err:     err,
+		})
+	}
+}
+
+func (b *Batch) trySplitWriteErrors(
+	ctx context.Context,
+	msgs []kafka.Message,
+	writeErrors kafka.WriteErrors,
+) ([]kafka.Message, bool) {
+	if len(writeErrors) != len(msgs) {
+		return nil, false
+	}
+	tooLargeCount := 0
+	hasOtherErr := false
+	for _, we := range writeErrors {
+		if we == nil {
+			continue
+		}
+		if errors.Is(we, kafka.MessageSizeTooLarge) {
+			tooLargeCount++
+		} else {
+			hasOtherErr = true
+		}
+	}
+	if tooLargeCount <= 1 || (b.sinkResponseHandler == nil && hasOtherErr) {
+		return nil, false
+	}
+
+	tooLarge := make([]kafka.Message, 0, tooLargeCount)
+	for i, we := range writeErrors {
+		if ctx.Err() != nil {
+			return nil, true
+		}
+		if we != nil && errors.Is(we, kafka.MessageSizeTooLarge) {
+			tooLarge = append(tooLarge, msgs[i])
+			continue
+		}
+		b.finalizeMessageOutcome(ctx, msgs[i], we)
+	}
+	return tooLarge, true
+}
+
+func (b *Batch) handleFlushError(
+	reqCtx context.Context,
+	stack []pendingChunk,
+	pending []kafka.Message,
+	err error,
+) []pendingChunk {
+	var writeErrors kafka.WriteErrors
+	var tooLargeErr kafka.MessageTooLargeError
+
+	switch {
+	case errors.As(err, &writeErrors):
+		if toSplit, handled := b.trySplitWriteErrors(reqCtx, pending, writeErrors); handled {
+			if len(toSplit) > 1 {
+				return appendSplitChunks(stack, toSplit)
+			}
+			return stack
+		}
+		if b.sinkResponseHandler != nil {
+			b.handleWriteError(reqCtx, pending, writeErrors, err)
+			return stack
+		}
+	case errors.As(err, &tooLargeErr):
+		if b.sinkResponseHandler != nil {
+			if next := b.handleMessageTooLargeError(reqCtx, pending, tooLargeErr); len(next) > 0 {
+				return append(stack, pendingChunk{msgs: next, bytes: totalSizeOfMessages(next)})
+			}
+			return stack
+		}
+	case errors.Is(err, kafka.MessageSizeTooLarge) && len(pending) > 1:
+		return appendSplitChunks(stack, pending)
+	default:
+		if b.sinkResponseHandler != nil {
+			b.recordBatchTopicOutcomes(countTopics(pending), false)
+			logger.Log.Error("batch producer flush default error", "error", config.SanitizeURLCredentialsInText(err.Error()))
+			b.handleResponseError(reqCtx, pending, err)
+			return stack
+		}
+	}
+
+	b.recordBatchTopicOutcomes(countTopics(pending), false)
+	safeErr := fmt.Errorf("batch producer flush error: %s", config.SanitizeURLCredentialsInText(err.Error()))
+	logger.Log.Error("error while flush", "error", safeErr)
+	panic(fmt.Errorf("batch producer flush error: %w", err))
+}
+
 func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
 	w := b.activeWriter()
 	if w == nil {
@@ -920,59 +1058,36 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 	b.batchInFlight.Add(1)
 	defer b.batchInFlight.Add(-1)
 
-	pending := msgs
-	pendingBytes := estBytes
-	for len(pending) > 0 {
+	stack := []pendingChunk{{msgs: msgs, bytes: estBytes}}
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		stack[len(stack)-1] = pendingChunk{}
+		stack = stack[:len(stack)-1]
+
 		reqCtx := b.requestContext()
 		if reqCtx.Err() != nil {
 			return true
 		}
 
 		startedTime := time.Now()
-		err := w.WriteMessages(reqCtx, pending...)
+		err := w.WriteMessages(reqCtx, top.msgs...)
 		elapsed := time.Since(startedTime)
 
 		if err != nil && b.isShutdownCancellation(err) {
 			return true
 		}
 
-		b.recordProduceMetrics(elapsed, len(pending), pendingBytes, err)
+		b.recordProduceMetrics(elapsed, len(top.msgs), top.bytes, err)
 
 		if err == nil {
-			b.recordBatchTopicOutcomes(countTopics(pending), true)
+			b.recordBatchTopicOutcomes(countTopics(top.msgs), true)
 			if b.sinkResponseHandler != nil {
-				b.handleResponseSuccess(reqCtx, pending)
+				b.handleResponseSuccess(reqCtx, top.msgs)
 			}
-			break
+			continue
 		}
 
-		if b.sinkResponseHandler == nil {
-			b.recordBatchTopicOutcomes(countTopics(pending), false)
-			safeErr := fmt.Errorf("batch producer flush error: %s", config.SanitizeURLCredentialsInText(err.Error()))
-			logger.Log.Error("error while flush", "error", safeErr)
-			panic(fmt.Errorf("batch producer flush error: %w", err))
-		}
-
-		var writeErrors kafka.WriteErrors
-		var tooLargeErr kafka.MessageTooLargeError
-		switch {
-		case errors.As(err, &writeErrors):
-			b.handleWriteError(reqCtx, pending, writeErrors, err)
-			pending = nil
-		case errors.As(err, &tooLargeErr):
-			next := b.handleMessageTooLargeError(reqCtx, pending, tooLargeErr)
-			if len(next) == 0 {
-				pending = nil
-				break
-			}
-			pending = next
-			pendingBytes = totalSizeOfMessages(pending)
-		default:
-			b.recordBatchTopicOutcomes(countTopics(pending), false)
-			logger.Log.Error("batch producer flush default error", "error", config.SanitizeURLCredentialsInText(err.Error()))
-			b.handleResponseError(reqCtx, pending, err)
-			pending = nil
-		}
+		stack = b.handleFlushError(reqCtx, stack, top.msgs, err)
 		if reqCtx.Err() != nil {
 			return true
 		}
@@ -997,21 +1112,7 @@ func (b *Batch) handleWriteError(ctx context.Context, msgs []kafka.Message, writ
 		if ctx.Err() != nil {
 			return
 		}
-		if writeErrors[i] != nil {
-			b.recordTopicOutcome(msgs[i].Topic, false)
-			b.sinkResponseHandler.OnError(&gKafka.SinkResponseHandlerContext{
-				Context: ctx,
-				Message: convertKafkaMessage(msgs[i]),
-				Err:     writeErrors[i],
-			})
-		} else {
-			b.recordTopicOutcome(msgs[i].Topic, true)
-			b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
-				Context: ctx,
-				Message: convertKafkaMessage(msgs[i]),
-				Err:     nil,
-			})
-		}
+		b.finalizeMessageOutcome(ctx, msgs[i], writeErrors[i])
 	}
 }
 
@@ -1097,16 +1198,51 @@ func convertKafkaMessage(src kafka.Message) *message.KafkaMessage {
 	}
 }
 
-func messageSize(m kafka.Message) int64 {
-	var headerSize int64
-	for _, header := range m.Headers {
-		headerSize += 2 + int64(len(header.Key)) + int64(len(header.Value))
-	}
-	return 14 + (4 + int64(len(m.Key))) + (4 + int64(len(m.Value))) + headerSize
+func sizeOfVarInt(v int64) int64 {
+	u := uint64((v << 1) ^ (v >> 63)) // zigzag encoding matching kafka-go/protocol
+	return int64((bits.Len64(u|1) + 6) / 7)
 }
 
+func sizeOfVarBytes(n int) int64 {
+	if n == 0 {
+		return 1 // both -1 (nil) and 0 (empty) encode to 1 byte in zigzag varint
+	}
+	ln := int64(n)
+	return sizeOfVarInt(ln) + ln
+}
+
+func nextBatchBytes(currentBytes, msgBytes int64) int64 {
+	if currentBytes == 0 {
+		return recordBatchV2HeaderBytes + msgBytes
+	}
+	return currentBytes + msgBytes
+}
+
+// messageSize returns a conservative upper bound on the encoded Kafka RecordBatch v2
+// byte size of a single record (excluding the per-batch 61-byte RecordBatch header).
+// Because messages in a batch may be split across partitions by kafka-go, timestampDelta
+// and offsetDelta use their worst-case zigzag varint widths (10 and 5 bytes) so the
+// estimate never undercounts regardless of partition grouping or timestamp skew.
+func messageSize(m kafka.Message) int64 {
+	body := 1 + // attributes
+		maxVarInt64Bytes + // timestampDelta
+		maxVarInt32Bytes + // offsetDelta
+		sizeOfVarBytes(len(m.Key)) +
+		sizeOfVarBytes(len(m.Value)) +
+		sizeOfVarInt(int64(len(m.Headers)))
+	for _, header := range m.Headers {
+		body += sizeOfVarBytes(len(header.Key)) + sizeOfVarBytes(len(header.Value))
+	}
+	return sizeOfVarInt(body) + body
+}
+
+// totalSizeOfMessages returns a conservative upper bound on the Kafka RecordBatch v2
+// wire size when messages are encoded together in a single partition batch.
 func totalSizeOfMessages(messages []kafka.Message) int64 {
-	var size int64
+	if len(messages) == 0 {
+		return 0
+	}
+	size := recordBatchV2HeaderBytes
 	for _, m := range messages {
 		size += messageSize(m)
 	}

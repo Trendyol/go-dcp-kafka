@@ -36,7 +36,7 @@ func newBatchSlot(initialCap int) *batchSlot {
 
 func (s *batchSlot) add(msg kafka.Message, msgBytes int64, eventTime time.Time) {
 	s.messages = append(s.messages, msg)
-	s.byteSize += msgBytes
+	s.byteSize = nextBatchBytes(s.byteSize, msgBytes)
 	if !eventTime.IsZero() {
 		s.latestEventTime = eventTime
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
+	"github.com/segmentio/kafka-go/protocol"
 )
 
 type fakeMessageWriter struct {
@@ -139,7 +142,7 @@ func TestAddMessagesDefersAckAndChunksByBytes(t *testing.T) {
 	msgA := kafka.Message{Topic: "t", Key: []byte("k1"), Value: []byte("12345")}
 	msgB := kafka.Message{Topic: "t", Key: []byte("k2"), Value: []byte("12345")}
 	msgOversized := kafka.Message{Topic: "t", Key: []byte("k3"), Value: make([]byte, 200)}
-	singleSize := messageSize(msgA)
+	twoMsgLimit := totalSizeOfMessages([]kafka.Message{msgA, msgB})
 
 	var acked atomic.Int32
 	var committed atomic.Int32
@@ -154,7 +157,7 @@ func TestAddMessagesDefersAckAndChunksByBytes(t *testing.T) {
 	}
 
 	// Exact limit for 2 messages: adding 2 keeps them in 1 batch, then flushes post-append.
-	b := newBatch(time.Second, 0, nil, 10, singleSize*2, 1, func() { committed.Add(1) }, nil)
+	b := newBatch(time.Second, 0, nil, 10, twoMsgLimit, 1, func() { committed.Add(1) }, nil)
 	b.writerOverride = fw
 	defer b.Close()
 
@@ -550,4 +553,361 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 		}, nil, nil)
 	}()
 	bRebal.Close()
+}
+
+func encodeRecordBatchV2Size(t *testing.T, msgs []kafka.Message) int64 {
+	t.Helper()
+	recs := make([]protocol.Record, len(msgs))
+	for i, m := range msgs {
+		var key, val protocol.Bytes
+		if m.Key != nil {
+			key = protocol.NewBytes(m.Key)
+		}
+		if m.Value != nil {
+			val = protocol.NewBytes(m.Value)
+		}
+		recs[i] = protocol.Record{
+			Time:    m.Time,
+			Key:     key,
+			Value:   val,
+			Headers: m.Headers,
+		}
+	}
+	rs := protocol.RecordSet{
+		Version: 2,
+		Records: protocol.NewRecordReader(recs...),
+	}
+	n, err := rs.WriteTo(io.Discard)
+	if err != nil {
+		t.Fatalf("RecordSet.WriteTo: %v", err)
+	}
+	return n - 4 // subtract 4-byte RecordSet length prefix to get RecordBatch v2 sizeInBytes
+}
+
+func TestTotalSizeOfMessagesBoundsRecordBatchV2WireSize(t *testing.T) {
+	if got := totalSizeOfMessages(nil); got != 0 {
+		t.Fatalf("expected 0 for empty slice, got %d", got)
+	}
+
+	manyHeaders := make([]kafka.Header, 128)
+	for i := range manyHeaders {
+		manyHeaders[i] = kafka.Header{
+			Key:   string(make([]byte, 100)),
+			Value: make([]byte, 100),
+		}
+	}
+	baseTime := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		msgs []kafka.Message
+	}{
+		{name: "single nil message", msgs: []kafka.Message{{Topic: "t"}}},
+		{name: "single empty slices", msgs: []kafka.Message{{Topic: "t", Key: []byte{}, Value: []byte{}}}},
+		{name: "single 1MiB boundary", msgs: []kafka.Message{{Topic: "t", Value: make([]byte, 1048554)}}},
+		{
+			name: "two 512KiB boundary",
+			msgs: []kafka.Message{
+				{Topic: "t", Value: make([]byte, 524266)},
+				{Topic: "t", Value: make([]byte, 524266)},
+			},
+		},
+		{name: "128 large headers", msgs: []kafka.Message{{Topic: "t", Value: make([]byte, 1024), Headers: manyHeaders}}},
+		{
+			name: "wide timestamp deltas and zero time",
+			msgs: []kafka.Message{
+				{Topic: "t", Time: baseTime, Value: make([]byte, 349500)},
+				{Topic: "t", Time: baseTime.AddDate(10, 0, 0), Value: make([]byte, 349500)},
+				{Topic: "t", Time: baseTime.AddDate(-10, 0, 0), Value: make([]byte, 349500)},
+				{Topic: "t", Value: make([]byte, 128)},
+			},
+		},
+		{
+			name: "large key and value with headers",
+			msgs: []kafka.Message{
+				{Topic: "t", Key: make([]byte, 100*1024), Value: make([]byte, 500*1024), Headers: manyHeaders},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			est := totalSizeOfMessages(tc.msgs)
+			wire := encodeRecordBatchV2Size(t, tc.msgs)
+			if est < wire {
+				t.Fatalf("estimate %d undercounted actual RecordBatch v2 wire size %d", est, wire)
+			}
+			// Verify tightness: worst-case timestampDelta + offsetDelta varint margin is small per record.
+			maxOverhead := int64(len(tc.msgs)) * 20
+			if est-wire > maxOverhead {
+				t.Fatalf("estimate %d exceeded wire size %d by more than %d bytes", est, wire, maxOverhead)
+			}
+		})
+	}
+
+	// Verify two 524,266-byte values (which previously summed to <= 1 MiB under v1 sizing
+	// and produced a 1,048,615-byte RecordBatch exceeding Kafka's 1,048,588-byte default)
+	// are now split into 2 separate batches across sync, pipelined, and AddMessages paths.
+	const oneMiB = 1024 * 1024
+	const brokerDefaultMax = 1048588
+	pair := []kafka.Message{
+		{Topic: "t", Key: []byte("k1"), Value: make([]byte, 524266)},
+		{Topic: "t", Key: []byte("k2"), Value: make([]byte, 524266)},
+	}
+	for _, conc := range []int{1, 4} {
+		fw := &fakeMessageWriter{}
+		b := newBatch(time.Second, 0, nil, 100, oneMiB, conc, nil, nil)
+		b.writerOverride = fw
+		b.ProcessBatch(len(pair), func(i int) (time.Time, []kafka.Message) {
+			return baseTime, []kafka.Message{pair[i]}
+		}, nil, nil)
+		b.Close()
+		batches := fw.recordedBatches()
+		if len(batches) != 2 {
+			t.Fatalf("conc=%d: expected 2 batches for two 524,266B values, got %d", conc, len(batches))
+		}
+		for i, batchMsgs := range batches {
+			if wire := encodeRecordBatchV2Size(t, batchMsgs); wire > brokerDefaultMax {
+				t.Fatalf("conc=%d batch %d wire size %d exceeds broker default %d", conc, i, wire, brokerDefaultMax)
+			}
+		}
+	}
+	// Verify AddMessages path as well.
+	fwAdd := &fakeMessageWriter{}
+	bAdd := newBatch(time.Second, 0, nil, 100, oneMiB, 1, nil, nil)
+	bAdd.writerOverride = fwAdd
+	for _, msg := range pair {
+		bAdd.AddMessages(nil, []kafka.Message{msg}, baseTime, true)
+	}
+	bAdd.FlushMessages()
+	bAdd.Close()
+	if got := len(fwAdd.recordedBatches()); got != 2 {
+		t.Fatalf("AddMessages: expected 2 batches for two 524,266B values, got %d", got)
+	}
+}
+
+func topicCounts(snap MetricSnapshot, topic string) (okCount, errCount int64) {
+	for _, entry := range snap.Messages {
+		if entry.Topic != topic {
+			continue
+		}
+		if entry.Result == "success" {
+			okCount += entry.Count
+		} else {
+			errCount += entry.Count
+		}
+	}
+	return okCount, errCount
+}
+
+func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
+	t.Run("no handler splits WriteErrors and skips succeeded siblings", func(t *testing.T) {
+		var delivered []string
+		fw := &fakeMessageWriter{
+			writeFn: func(_ context.Context, msgs []kafka.Message) error {
+				if len(msgs) == 5 {
+					// Index 0 succeeded on another partition; indices 1..4 hit MessageSizeTooLarge.
+					delivered = append(delivered, string(msgs[0].Key))
+					return kafka.WriteErrors{
+						nil,
+						kafka.MessageSizeTooLarge,
+						kafka.MessageSizeTooLarge,
+						kafka.MessageSizeTooLarge,
+						kafka.MessageSizeTooLarge,
+					}
+				}
+				if len(msgs) > 2 {
+					errs := make(kafka.WriteErrors, len(msgs))
+					for i := range errs {
+						errs[i] = kafka.MessageSizeTooLarge
+					}
+					return errs
+				}
+				for _, m := range msgs {
+					delivered = append(delivered, string(m.Key))
+				}
+				return nil
+			},
+		}
+		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		b.writerOverride = fw
+		defer b.Close()
+
+		input := []kafka.Message{
+			{Topic: "t", Key: []byte("m0")},
+			{Topic: "t", Key: []byte("m1")},
+			{Topic: "t", Key: []byte("m2")},
+			{Topic: "t", Key: []byte("m3")},
+			{Topic: "t", Key: []byte("m4")},
+		}
+		b.ProcessBatch(len(input), func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{input[i]}
+		}, nil, nil)
+
+		want := []string{"m0", "m1", "m2", "m3", "m4"}
+		if !slices.Equal(delivered, want) {
+			t.Fatalf("delivered order mismatch: got %v want %v", delivered, want)
+		}
+		snap := b.SnapshotMetrics()
+		okCount, errCount := topicCounts(snap, "t")
+		if okCount != 5 || errCount != 0 {
+			t.Fatalf("expected 5 success / 0 error (no double count), got ok=%d err=%d", okCount, errCount)
+		}
+	})
+
+	t.Run("with handler isolates single oversized message and other errors", func(t *testing.T) {
+		var errVals []error
+		h := &recordingSinkHandler{
+			onErrFn: func(ctx *gKafka.SinkResponseHandlerContext) {
+				errVals = append(errVals, ctx.Err)
+			},
+		}
+		var delivered []string
+		otherErr := errors.New("partition failure")
+		fw := &fakeMessageWriter{
+			writeFn: func(_ context.Context, msgs []kafka.Message) error {
+				if len(msgs) == 5 {
+					delivered = append(delivered, string(msgs[0].Key))
+					return kafka.WriteErrors{
+						nil,
+						otherErr,
+						kafka.MessageSizeTooLarge,
+						kafka.MessageSizeTooLarge,
+						kafka.MessageSizeTooLarge,
+					}
+				}
+				for _, m := range msgs {
+					if string(m.Key) == "big" {
+						errs := make(kafka.WriteErrors, len(msgs))
+						for i := range errs {
+							errs[i] = kafka.MessageSizeTooLarge
+						}
+						return errs
+					}
+				}
+				for _, m := range msgs {
+					delivered = append(delivered, string(m.Key))
+				}
+				return nil
+			},
+		}
+		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, h)
+		b.writerOverride = fw
+		defer b.Close()
+
+		input := []kafka.Message{
+			{Topic: "t", Key: []byte("ok0")},
+			{Topic: "t", Key: []byte("other")},
+			{Topic: "t", Key: []byte("ok1")},
+			{Topic: "t", Key: []byte("big")},
+			{Topic: "t", Key: []byte("ok2")},
+		}
+		b.ProcessBatch(len(input), func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{input[i]}
+		}, nil, nil)
+
+		if !slices.Equal(delivered, []string{"ok0", "ok1", "ok2"}) {
+			t.Fatalf("unexpected delivered messages: %v", delivered)
+		}
+		if len(h.successes) != 3 || len(h.errors) != 2 {
+			t.Fatalf("expected 3 successes and 2 errors, got ok=%d err=%d", len(h.successes), len(h.errors))
+		}
+		if !slices.Equal(h.errors, []string{"other", "big"}) {
+			t.Fatalf("unexpected error keys: %v", h.errors)
+		}
+		if len(errVals) != 2 || !errors.Is(errVals[0], otherErr) || !errors.Is(errVals[1], kafka.MessageSizeTooLarge) {
+			t.Fatalf("unexpected error values: %v", errVals)
+		}
+		snap := b.SnapshotMetrics()
+		okCount, errCount := topicCounts(snap, "t")
+		if okCount != 3 || errCount != 2 {
+			t.Fatalf("unexpected metrics: ok=%d err=%d", okCount, errCount)
+		}
+	})
+
+	t.Run("no handler panics on mixed fatal error or unsplit single oversized message", func(t *testing.T) {
+		var mixedCalls atomic.Int32
+		fwMixed := &fakeMessageWriter{
+			writeFn: func(_ context.Context, _ []kafka.Message) error {
+				mixedCalls.Add(1)
+				return kafka.WriteErrors{kafka.MessageSizeTooLarge, kafka.MessageSizeTooLarge, errors.New("fatal")}
+			},
+		}
+		bMixed := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		bMixed.writerOverride = fwMixed
+		defer bMixed.Close()
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic on mixed fatal WriteErrors without handler")
+				}
+			}()
+			bMixed.ProcessBatch(3, func(i int) (time.Time, []kafka.Message) {
+				return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k%d", i))}}
+			}, nil, nil)
+		}()
+		if got := mixedCalls.Load(); got != 1 {
+			t.Fatalf("expected immediate panic without retry on mixed fatal error, got %d calls", got)
+		}
+
+		var singleCalls atomic.Int32
+		fwSingle := &fakeMessageWriter{
+			writeFn: func(_ context.Context, msgs []kafka.Message) error {
+				singleCalls.Add(1)
+				errs := make(kafka.WriteErrors, len(msgs))
+				for i := range errs {
+					errs[i] = kafka.MessageSizeTooLarge
+				}
+				return errs
+			},
+		}
+		bSingle := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		bSingle.writerOverride = fwSingle
+		defer bSingle.Close()
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic once single message still returns MessageSizeTooLarge")
+				}
+			}()
+			bSingle.ProcessBatch(2, func(i int) (time.Time, []kafka.Message) {
+				return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k%d", i))}}
+			}, nil, nil)
+		}()
+		if got := singleCalls.Load(); got != 2 {
+			t.Fatalf("expected split attempt then panic on first single message, got %d calls", got)
+		}
+	})
+
+	t.Run("bare MessageSizeTooLarge bisects in order", func(t *testing.T) {
+		h := &recordingSinkHandler{}
+		var delivered []string
+		fw := &fakeMessageWriter{
+			writeFn: func(_ context.Context, msgs []kafka.Message) error {
+				if len(msgs) > 1 {
+					return kafka.MessageSizeTooLarge
+				}
+				if string(msgs[0].Key) == "huge" {
+					return kafka.MessageSizeTooLarge
+				}
+				delivered = append(delivered, string(msgs[0].Key))
+				return nil
+			},
+		}
+		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, h)
+		b.writerOverride = fw
+		defer b.Close()
+
+		keys := []string{"a", "huge", "b"}
+		b.ProcessBatch(len(keys), func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(keys[i])}}
+		}, nil, nil)
+
+		if !slices.Equal(delivered, []string{"a", "b"}) {
+			t.Fatalf("unexpected delivered order: %v", delivered)
+		}
+		if !slices.Equal(h.errors, []string{"huge"}) {
+			t.Fatalf("expected only 'huge' in OnError, got %v", h.errors)
+		}
+	})
 }
