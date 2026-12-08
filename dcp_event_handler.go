@@ -36,9 +36,9 @@ func (h *DcpEventHandler) BeforeRebalanceStart() {
 	if h == nil || h.producerBatch == nil {
 		return
 	}
-	// Force synchronous draining and commits during incremental rebalance so no
-	// async Kafka writes remain in flight after vBuckets are released to another
-	// pod and manual checkpoints are not dropped before eviction.
+	// Force synchronous draining (and commits in manual mode) during incremental
+	// rebalance so no async Kafka writes remain in flight after vBuckets are
+	// released to another pod and all acked offsets are saved before eviction.
 	h.producerBatch.SetForceCommit(true)
 	h.drainAndCommitRebalance()
 }

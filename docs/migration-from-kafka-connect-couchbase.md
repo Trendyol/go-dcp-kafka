@@ -66,7 +66,7 @@ Unlike migrations that require a full backfill, `go-dcp-kafka`'s `metadata.type:
 | `producer.override.client.id` | `kafka.clientID` | Sent on both plaintext and TLS connections. |
 | `metadata.max.age.ms` | `kafka.metadataTTL: 60s` *(default)* | Optional `kafka.metadataTopics` restricts cached topic metadata (mapped topics, `rejectionLog.topic`, and `kafka`/`connect` metadata topics are merged in automatically). |
 | Worker `offset.storage.topic = connect-offsets` | `metadata.type: connect` + `metadata.config.topic` | `metadata.config.topic` defaults to `connect-offsets`. Verified to have `cleanup.policy` containing `compact` at startup. |
-| Worker `offset.flush.interval.ms` | `kafka.batchCommitTickerDuration: 5s` *(default)* | Periodic manual checkpoint commit interval (`0s` commits synchronously after every batch). Always drained & committed synchronously on rebalance/shutdown. |
+| Worker `offset.flush.interval.ms` | `checkpoint.interval: 60s` *(default)* | Native `go-dcp` periodic checkpoint save interval when `checkpoint.type: auto` *(default)*. Set `checkpoint.type: manual` to commit synchronously after every flushed batch. In-flight batches are always drained synchronously on rebalance and shutdown. |
 | `security.protocol = SSL` / `SASL_SSL` | `kafka.secureConnection: true` | Minimum TLS 1.2. Requires an explicit CA (`rootCA`/`rootCAPath`/`interCA`/`interCAPath`) unless `kafka.tls.skipVerify: true` (OS root CAs are not loaded). |
 | `ssl.truststore.location` | `kafka.rootCAPath` / `kafka.interCAPath` | Strict `$VAR`/`${VAR}` expansion (errors on unset variables) and strict PEM validation. Inline `rootCA`/`interCA` are redacted in logs. |
 | `sasl.mechanism = SCRAM-SHA-512` / `SCRAM-SHA-256` | `kafka.scramAlgorithm: SHA512` *(default)* | Also supports `SHA256`. Pair with `kafka.scramUsername` and `kafka.scramPassword` (redacted in logs). Omit both for TLS-only / mTLS. |
@@ -125,7 +125,8 @@ collectionNames:
   - customers
 
 checkpoint:
-  type: manual
+  type: auto # default; set "manual" to commit synchronously after every flushed batch
+  interval: 60s # go-dcp default periodic save interval for checkpoint.type: auto
   autoReset: earliest
 
 rollbackMitigation:
@@ -161,7 +162,6 @@ kafka:
   producerBatchSize: 2000
   producerBatchBytes: 1mb
   producerBatchTickerDuration: 1s
-  batchCommitTickerDuration: 5s
   concurrentRequest: 4
   requiredAcks: -1 # all ISR
   compression: 3 # 3 = LZ4
@@ -261,7 +261,7 @@ Plan for these differences before cutover:
 
 * **Sink connector (`CouchbaseSinkConnector`):** `go-dcp-kafka` is a **source** connector only (Couchbase → Kafka).
 * **Kafka Connect `Converter` / SMT / Schema Registry plugins:** Replace declarative plugin chains with Go code inside `Mapper` or `SetBatchMapper`.
-* **Java producer idempotence / exactly-once (`enable.idempotence` / transactional source):** `go-dcp-kafka` uses `segmentio/kafka-go` and provides **at-least-once** delivery (`checkpoint.type: manual`, ack strictly after Kafka produce succeeds). Ensure downstream consumers are idempotent on `(topic, key)` / `cas`.
+* **Java producer idempotence / exactly-once (`enable.idempotence` / transactional source):** `go-dcp-kafka` uses `segmentio/kafka-go` and provides **at-least-once** delivery (FIFO offset ack strictly after Kafka produce succeeds; `checkpoint.type: auto` by default or `manual` for per-batch commits). Ensure downstream consumers are idempotent on `(topic, key)` / `cas`.
 * **SASL mechanisms beyond SCRAM:** Only TLS/mTLS and `SCRAM-SHA-512` / `SCRAM-SHA-256` are built in (`PLAIN`, `OAUTHBEARER`, and Kerberos `GSSAPI` are not).
 * **JKS / PKCS12 truststores & OS system root CAs:** Export CA certificates to PEM and reference them via `rootCAPath`/`interCAPath` (or inline `rootCA`/`interCA`). Setting `secureConnection: true` does **not** load OS system root CAs; you must supply an explicit CA unless `tls.skipVerify: true`.
 * **`couchbase.black.hole.topic` & `couchbase.initial.offset.topic`:** Not needed; `go-dcp` advances checkpoints directly via `metadata.type` and `checkpoint.autoReset` / `checkpoint.initialOffsets`.

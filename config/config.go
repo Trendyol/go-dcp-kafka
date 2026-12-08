@@ -29,12 +29,12 @@ const (
 	defaultReadTimeout                 = 30 * time.Second
 	defaultWriteTimeout                = 30 * time.Second
 	defaultProducerBatchTickerDuration = time.Second
-	defaultBatchCommitTickerDuration   = 5 * time.Second
 	defaultProducerBatchSize           = 2000
 	defaultProducerBatchBytes          = "1mb"
 	defaultMetadataTTL                 = 60 * time.Second
 	defaultConcurrentRequest           = 4
 	defaultDcpPriority                 = config.DcpPriorityHigh
+	checkpointTypeManual               = "manual"
 )
 
 // TLS configures optional TLS behavior when Kafka.SecureConnection is true.
@@ -80,20 +80,11 @@ func (t *TLS) isZero() bool {
 	return !t.SkipVerify && len(t.Cert) == 0 && len(t.Key) == 0
 }
 
-func cloneDurationPtr(p *time.Duration) *time.Duration {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
 type Kafka struct {
-	ProducerBatchBytes        any               `yaml:"producerBatchBytes"`
-	BatchCommitTickerDuration *time.Duration    `yaml:"batchCommitTickerDuration"`
-	TLS                       *TLS              `yaml:"tls"`
-	CollectionTopicMapping    map[string]string `yaml:"collectionTopicMapping"`
-	InterCAPath               string            `yaml:"interCAPath"`
+	ProducerBatchBytes     any               `yaml:"producerBatchBytes"`
+	TLS                    *TLS              `yaml:"tls"`
+	CollectionTopicMapping map[string]string `yaml:"collectionTopicMapping"`
+	InterCAPath            string            `yaml:"interCAPath"`
 	// Non-empty InterCA is redacted to "*****" in MarshalJSON, String, and LogValue.
 	InterCA       string `yaml:"interCA"`
 	ScramUsername string `yaml:"scramUsername"`
@@ -182,7 +173,6 @@ func (k *Kafka) GetCompression() int8 {
 // Clone returns a deep copy of Kafka so callers and connector internals share no mutable state.
 func (k Kafka) Clone() Kafka {
 	cp := k
-	cp.BatchCommitTickerDuration = cloneDurationPtr(k.BatchCommitTickerDuration)
 	cp.TLS = k.TLS.clone()
 	cp.Brokers = slices.Clone(k.Brokers)
 	cp.MetadataTopics = slices.Clone(k.MetadataTopics)
@@ -323,11 +313,6 @@ func (c *Connector) ApplyDefaults() {
 		c.Kafka.ProducerBatchTickerDuration = defaultProducerBatchTickerDuration
 	}
 
-	if c.Kafka.BatchCommitTickerDuration == nil {
-		duration := defaultBatchCommitTickerDuration
-		c.Kafka.BatchCommitTickerDuration = &duration
-	}
-
 	if c.Kafka.ProducerBatchSize == 0 {
 		c.Kafka.ProducerBatchSize = defaultProducerBatchSize
 	}
@@ -354,6 +339,21 @@ func (c *Connector) ApplyDefaults() {
 
 	if strings.TrimSpace(c.Dcp.Dcp.Config.Priority) == "" {
 		c.Dcp.Dcp.Config.Priority = defaultDcpPriority
+	}
+
+	if normalized, err := normalizeCheckpointType(c.Dcp.Checkpoint.Type); err == nil {
+		c.Dcp.Checkpoint.Type = normalized
+	}
+}
+
+func normalizeCheckpointType(cpType string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(cpType)) {
+	case "", config.CheckpointTypeAuto:
+		return config.CheckpointTypeAuto, nil
+	case checkpointTypeManual:
+		return checkpointTypeManual, nil
+	default:
+		return "", fmt.Errorf("checkpoint.type: invalid value %q (expected \"auto\" or \"manual\")", cpType)
 	}
 }
 
@@ -407,7 +407,11 @@ func (c *Connector) Validate() error {
 	if err := validateSecurityConfig(k); err != nil {
 		return err
 	}
-	return validateTopicAndIdentifierConfig(k)
+	if err := validateTopicAndIdentifierConfig(k); err != nil {
+		return err
+	}
+	_, err := normalizeCheckpointType(c.Dcp.Checkpoint.Type)
+	return err
 }
 
 func validateBrokers(brokers []string) error {
@@ -438,9 +442,6 @@ func validateBatchConfig(k *Kafka) error {
 	}
 	if k.ProducerBatchTickerDuration < 0 {
 		return fmt.Errorf("kafka.producerBatchTickerDuration: must be non-negative (got %v)", k.ProducerBatchTickerDuration)
-	}
-	if k.BatchCommitTickerDuration != nil && *k.BatchCommitTickerDuration < 0 {
-		return fmt.Errorf("kafka.batchCommitTickerDuration: must be non-negative (got %v)", *k.BatchCommitTickerDuration)
 	}
 	if k.ConcurrentRequest < 0 || k.ConcurrentRequest > maxConcurrentRequest {
 		return fmt.Errorf("kafka.concurrentRequest: must be between 0 and %d (got %d)", maxConcurrentRequest, k.ConcurrentRequest)

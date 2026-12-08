@@ -27,7 +27,14 @@ func TestConnectorValidate(t *testing.T) {
 		t.Fatalf("expected valid config, got: %v", err)
 	}
 
-	negDur := -time.Second
+	for _, cpType := range []string{"", "   ", "auto", "AUTO", " Auto ", "manual", "MANUAL", " Manual "} {
+		cfg := validTestConfig()
+		cfg.Dcp.Checkpoint.Type = cpType
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("expected checkpoint.type %q valid, got: %v", cpType, err)
+		}
+	}
+
 	tests := []struct {
 		name    string
 		mutate  func(*Connector)
@@ -79,9 +86,9 @@ func TestConnectorValidate(t *testing.T) {
 			wantSub: "producerBatchTickerDuration",
 		},
 		{
-			name:    "negative commit ticker",
-			mutate:  func(c *Connector) { c.Kafka.BatchCommitTickerDuration = &negDur },
-			wantSub: "batchCommitTickerDuration",
+			name:    "invalid checkpoint type",
+			mutate:  func(c *Connector) { c.Dcp.Checkpoint.Type = "bogus" },
+			wantSub: "checkpoint.type",
 		},
 		{
 			name:    "negative concurrent request",

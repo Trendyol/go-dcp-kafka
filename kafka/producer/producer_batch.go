@@ -43,7 +43,6 @@ type Batch struct {
 	latestEventTime            time.Time
 	sinkResponseHandler        gKafka.SinkResponseHandler
 	batchTicker                *time.Ticker
-	batchCommitTicker          *time.Ticker
 	Writer                     *kafka.Writer
 	handlerWriter              *kafka.Writer
 	writerOverride             messageWriter
@@ -71,7 +70,6 @@ type Batch struct {
 	lastBatchSize              int64
 	lastBatchByteSize          int64
 	batchTickerDuration        time.Duration
-	commitTickerDuration       time.Duration
 	shutdownDrainTimeout       time.Duration
 	batchLimit                 int
 	batchBytes                 int64
@@ -104,7 +102,6 @@ type Batch struct {
 	writerCloseOnce            sync.Once
 	writerCloseErr             error
 	hasUncommittedAcks         atomic.Bool
-	commitLoopRunning          atomic.Bool
 	batchLoopRunning           atomic.Bool
 	forceCommit                atomic.Bool
 	stopping                   atomic.Bool
@@ -112,13 +109,13 @@ type Batch struct {
 	explicitClose              atomic.Bool
 	syncCanceled               atomic.Bool
 	closing                    atomic.Bool
+	manualCommit               bool
 	finiteMode                 bool
 	isDcpRebalancing           bool
 }
 
 func newBatch(
 	batchTime time.Duration,
-	commitTime time.Duration,
 	writer *kafka.Writer,
 	batchLimit int,
 	batchBytes int64,
@@ -130,7 +127,6 @@ func newBatch(
 	initialCap := max(batchLimit, 0)
 	b := &Batch{
 		batchTickerDuration:  batchTime,
-		commitTickerDuration: commitTime,
 		shutdownDrainTimeout: defaultShutdownDrainTimeout,
 		stopCh:               make(chan struct{}),
 		reqCtx:               reqCtx,
@@ -302,8 +298,9 @@ func (b *Batch) isStopping() bool {
 	return b.stopping.Load() || b.shuttingDown.Load()
 }
 
-// SetForceCommit switches between periodic decoupled checkpoint commits and
-// immediate commits after each acknowledged batch (used during rebalance/shutdown).
+// SetForceCommit switches pipelined batch processing to drain synchronously so
+// in-flight writes and offset acknowledgments complete before returning
+// (used during rebalance and shutdown).
 func (b *Batch) SetForceCommit(force bool) {
 	if b == nil {
 		return
@@ -505,52 +502,20 @@ func (b *Batch) StartBatchTicker() {
 	}()
 }
 
-// StartCommitLoop runs periodic decoupled checkpoint commits while uncommitted
-// acknowledgments exist. It exits cleanly on Close.
-func (b *Batch) StartCommitLoop() {
-	if b == nil || b.commitTickerDuration <= 0 {
-		return
-	}
-	b.loopMu.Lock()
-	if b.isClosed() || b.commitLoopRunning.Load() {
-		b.loopMu.Unlock()
-		return
-	}
-	ticker := time.NewTicker(b.commitTickerDuration)
-	b.batchCommitTicker = ticker
-	b.commitLoopRunning.Store(true)
-	b.loopsWG.Add(1)
-	stopCh := b.stopCh
-	b.loopMu.Unlock()
-
-	go func() {
-		defer func() {
-			ticker.Stop()
-			b.commitLoopRunning.Store(false)
-			b.loopsWG.Done()
-		}()
-		for {
-			select {
-			case <-stopCh:
-				return
-			case <-ticker.C:
-				b.FlushPendingCommit()
-			}
-		}
-	}()
-}
-
 func (b *Batch) commitAfterAck(commitFn func()) {
-	b.hasUncommittedAcks.Store(true)
-	if !b.commitLoopRunning.Load() || b.isForceCommit() {
-		b.runCommit(commitFn)
+	if !b.manualCommit {
+		return
 	}
+	b.hasUncommittedAcks.Store(true)
+	b.runCommit(commitFn)
 }
 
-// FlushPendingCommit persists the latest acknowledged checkpoints if any new
-// acks occurred since the previous commit and no fatal error has been latched.
+// FlushPendingCommit persists the latest acknowledged checkpoints in manual
+// checkpoint mode if any new acks occurred since the previous commit and no
+// fatal error has been latched. In auto checkpoint mode it is a no-op because
+// go-dcp manages checkpoint saves.
 func (b *Batch) FlushPendingCommit() {
-	if b == nil || b.hasFatalErr() || b.wasCanceled() {
+	if b == nil || !b.manualCommit || b.hasFatalErr() || b.wasCanceled() {
 		return
 	}
 	if !b.hasUncommittedAcks.Load() {
@@ -560,6 +525,9 @@ func (b *Batch) FlushPendingCommit() {
 }
 
 func (b *Batch) runCommit(commitFn func()) {
+	if !b.manualCommit {
+		return
+	}
 	fn := commitFn
 	if fn == nil {
 		fn = b.dcpCheckpointCommit
@@ -628,9 +596,6 @@ func (b *Batch) Close() {
 		b.closeStopCh()
 		if b.batchTicker != nil {
 			b.batchTicker.Stop()
-		}
-		if b.batchCommitTicker != nil {
-			b.batchCommitTicker.Stop()
 		}
 		b.loopMu.Unlock()
 		if b.pipeline != nil {

@@ -3,6 +3,7 @@ package producer
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Trendyol/go-dcp-kafka/config"
@@ -69,14 +70,8 @@ func NewProducer(kafkaClient gKafka.Client,
 		succeeded = true
 	}
 
-	var commitTickerDuration time.Duration
-	if cfg.Kafka.BatchCommitTickerDuration != nil {
-		commitTickerDuration = *cfg.Kafka.BatchCommitTickerDuration
-	}
-
 	batch := newBatch(
 		cfg.Kafka.ProducerBatchTickerDuration,
-		commitTickerDuration,
 		writer,
 		cfg.Kafka.ProducerBatchSize,
 		batchBytes,
@@ -86,6 +81,7 @@ func NewProducer(kafkaClient gKafka.Client,
 	)
 	batch.handlerWriter = handlerWriter
 	batch.finiteMode = cfg.Dcp.Dcp.Mode == dcpConfig.DcpModeFinite
+	batch.manualCommit = strings.EqualFold(strings.TrimSpace(cfg.Dcp.Checkpoint.Type), "manual")
 	if dc, ok := kafkaClient.(interface{ CancelDial() }); ok {
 		batch.cancelDial = dc.CancelDial
 	}
@@ -105,13 +101,6 @@ func (p *Producer) StartBatch() {
 		return
 	}
 	p.ProducerBatch.StartBatchTicker()
-}
-
-func (p *Producer) StartCommitLoop() {
-	if p == nil || p.ProducerBatch == nil {
-		return
-	}
-	p.ProducerBatch.StartCommitLoop()
 }
 
 func (p *Producer) Produce(

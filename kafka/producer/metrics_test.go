@@ -49,7 +49,7 @@ func TestLatencyHistogramConcurrentAndBounds(t *testing.T) {
 }
 
 func TestTopicCardinalityCapAndSnapshotCopy(t *testing.T) {
-	b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	defer b.Close()
 
 	for i := range maxTrackedTopicLabels + 25 {
@@ -97,7 +97,7 @@ func (s *stubRejectionMetricsHandler) SnapshotRejectionMetrics() (uint64, uint64
 
 func TestEnrichedProduceMetricsAndErrorClassification(t *testing.T) {
 	rej := &stubRejectionMetricsHandler{ok: 3, errCnt: 1, trunc: 2}
-	b := newBatch(time.Second, 0, &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}, 2, 1024, 2, func() {}, rej)
+	b := newBatch(time.Second, &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}, 2, 1024, 2, func() {}, rej)
 	defer b.Close()
 
 	// Exercise all 6 produce error classifications including WriteErrors unwrap.

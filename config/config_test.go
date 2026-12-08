@@ -29,9 +29,6 @@ func TestApplyDefaults(t *testing.T) {
 	if cfg.Kafka.ProducerBatchTickerDuration != time.Second {
 		t.Fatalf("expected ProducerBatchTickerDuration 1s, got %v", cfg.Kafka.ProducerBatchTickerDuration)
 	}
-	if cfg.Kafka.BatchCommitTickerDuration == nil || *cfg.Kafka.BatchCommitTickerDuration != 5*time.Second {
-		t.Fatalf("expected BatchCommitTickerDuration 5s, got %v", cfg.Kafka.BatchCommitTickerDuration)
-	}
 	if cfg.Kafka.ProducerBatchSize != 2000 {
 		t.Fatalf("expected ProducerBatchSize 2000, got %d", cfg.Kafka.ProducerBatchSize)
 	}
@@ -54,11 +51,20 @@ func TestApplyDefaults(t *testing.T) {
 	if cfg.Dcp.Dcp.Config.Priority != dcpConfig.DcpPriorityHigh {
 		t.Fatalf("expected Dcp.Config.Priority %q, got %q", dcpConfig.DcpPriorityHigh, cfg.Dcp.Dcp.Config.Priority)
 	}
+	if cfg.Dcp.Checkpoint.Type != dcpConfig.CheckpointTypeAuto {
+		t.Fatalf("expected Checkpoint.Type %q, got %q", dcpConfig.CheckpointTypeAuto, cfg.Dcp.Checkpoint.Type)
+	}
+	if cfg.Dcp.Checkpoint.Interval != 0 {
+		t.Fatalf("expected Checkpoint.Interval left unset for go-dcp native 60s default, got %v", cfg.Dcp.Checkpoint.Interval)
+	}
 
-	// Explicit 0s commit ticker, ConcurrentRequest=1, and lower/custom DCP priorities must be preserved.
-	zero := time.Duration(0)
+	// Explicit ConcurrentRequest=1, Checkpoint.Type/Interval, and lower/custom DCP priorities must be preserved.
 	cfg2 := &Connector{
 		Dcp: dcpConfig.Dcp{
+			Checkpoint: dcpConfig.Checkpoint{
+				Type:     " MANUAL ",
+				Interval: 15 * time.Second,
+			},
 			Dcp: dcpConfig.ExternalDcp{
 				Config: dcpConfig.ExternalDcpConfig{
 					Priority: dcpConfig.DcpPriorityLow,
@@ -66,14 +72,16 @@ func TestApplyDefaults(t *testing.T) {
 			},
 		},
 		Kafka: Kafka{
-			BatchCommitTickerDuration: &zero,
-			RequiredAcks:              -1,
-			ConcurrentRequest:         1,
+			RequiredAcks:      -1,
+			ConcurrentRequest: 1,
 		},
 	}
 	cfg2.ApplyDefaults()
-	if *cfg2.Kafka.BatchCommitTickerDuration != 0 {
-		t.Fatalf("expected explicit 0s BatchCommitTickerDuration preserved, got %v", *cfg2.Kafka.BatchCommitTickerDuration)
+	if cfg2.Dcp.Checkpoint.Type != checkpointTypeManual {
+		t.Fatalf("expected normalized Checkpoint.Type %q, got %q", checkpointTypeManual, cfg2.Dcp.Checkpoint.Type)
+	}
+	if cfg2.Dcp.Checkpoint.Interval != 15*time.Second {
+		t.Fatalf("expected explicit Checkpoint.Interval 15s preserved, got %v", cfg2.Dcp.Checkpoint.Interval)
 	}
 	if cfg2.Kafka.RequiredAcks != -1 || cfg2.Kafka.ConcurrentRequest != 1 {
 		t.Fatalf("explicit values overwritten: acks=%d concurrent=%d", cfg2.Kafka.RequiredAcks, cfg2.Kafka.ConcurrentRequest)
@@ -84,6 +92,9 @@ func TestApplyDefaults(t *testing.T) {
 
 	cfg3 := &Connector{
 		Dcp: dcpConfig.Dcp{
+			Checkpoint: dcpConfig.Checkpoint{
+				Type: " Auto ",
+			},
 			Dcp: dcpConfig.ExternalDcp{
 				Config: dcpConfig.ExternalDcpConfig{
 					Priority: "   ",
@@ -95,6 +106,21 @@ func TestApplyDefaults(t *testing.T) {
 	if cfg3.Dcp.Dcp.Config.Priority != dcpConfig.DcpPriorityHigh {
 		t.Fatalf("expected whitespace Dcp.Config.Priority to default to %q, got %q", dcpConfig.DcpPriorityHigh, cfg3.Dcp.Dcp.Config.Priority)
 	}
+	if cfg3.Dcp.Checkpoint.Type != dcpConfig.CheckpointTypeAuto {
+		t.Fatalf("expected Checkpoint.Type normalized to %q, got %q", dcpConfig.CheckpointTypeAuto, cfg3.Dcp.Checkpoint.Type)
+	}
+
+	// Whitespace Checkpoint.Type defaults to "auto"; invalid values stay untouched for Validate().
+	cfgWS := &Connector{Dcp: dcpConfig.Dcp{Checkpoint: dcpConfig.Checkpoint{Type: "   "}}}
+	cfgWS.ApplyDefaults()
+	if cfgWS.Dcp.Checkpoint.Type != dcpConfig.CheckpointTypeAuto {
+		t.Fatalf("expected whitespace Checkpoint.Type to default to %q, got %q", dcpConfig.CheckpointTypeAuto, cfgWS.Dcp.Checkpoint.Type)
+	}
+	cfgBad := &Connector{Dcp: dcpConfig.Dcp{Checkpoint: dcpConfig.Checkpoint{Type: "bogus"}}}
+	cfgBad.ApplyDefaults()
+	if cfgBad.Dcp.Checkpoint.Type != "bogus" {
+		t.Fatalf("expected invalid Checkpoint.Type preserved for Validate(), got %q", cfgBad.Dcp.Checkpoint.Type)
+	}
 }
 
 func TestCloneIsolation(t *testing.T) {
@@ -103,17 +129,15 @@ func TestCloneIsolation(t *testing.T) {
 		t.Fatal("expected nil Clone for nil Connector")
 	}
 
-	commit := 3 * time.Second
 	orig := &Connector{
 		Dcp: dcpConfig.Dcp{
 			Hosts:    []string{"localhost:8091"},
 			Password: "secret",
 		},
 		Kafka: Kafka{
-			Brokers:                   []string{"b1:9092"},
-			MetadataTopics:            []string{"t1"},
-			CollectionTopicMapping:    map[string]string{"_default": "t1"},
-			BatchCommitTickerDuration: &commit,
+			Brokers:                []string{"b1:9092"},
+			MetadataTopics:         []string{"t1"},
+			CollectionTopicMapping: map[string]string{"_default": "t1"},
 			TLS: &TLS{
 				Cert:       []byte("cert-bytes"),
 				Key:        []byte("key-bytes"),
@@ -126,7 +150,6 @@ func TestCloneIsolation(t *testing.T) {
 	cp.Kafka.Brokers[0] = "mutated:9092"
 	cp.Kafka.MetadataTopics[0] = "mutated"
 	cp.Kafka.CollectionTopicMapping["_default"] = "mutated"
-	*cp.Kafka.BatchCommitTickerDuration = 99 * time.Second
 	cp.Kafka.TLS.Cert[0] = 'X'
 	cp.Kafka.TLS.Key[0] = 'Y'
 	cp.Dcp.Hosts[0] = "other:8091"
@@ -134,7 +157,6 @@ func TestCloneIsolation(t *testing.T) {
 	if orig.Kafka.Brokers[0] != "b1:9092" ||
 		orig.Kafka.MetadataTopics[0] != "t1" ||
 		orig.Kafka.CollectionTopicMapping["_default"] != "t1" ||
-		*orig.Kafka.BatchCommitTickerDuration != 3*time.Second ||
 		string(orig.Kafka.TLS.Cert) != "cert-bytes" ||
 		string(orig.Kafka.TLS.Key) != "key-bytes" ||
 		orig.Dcp.Hosts[0] != "localhost:8091" {

@@ -493,15 +493,11 @@ func startConnectorAsync(t *testing.T, c dcpkafka.Connector) (stop func()) {
 }
 
 func baseLiveConfig(env testEnv, bucket, groupName string, port int, kCfg config.Kafka) *config.Connector {
-	commitZero := time.Duration(0)
 	if kCfg.ProducerBatchSize == 0 {
 		kCfg.ProducerBatchSize = 50
 	}
 	if kCfg.ProducerBatchTickerDuration == 0 {
 		kCfg.ProducerBatchTickerDuration = 100 * time.Millisecond
-	}
-	if kCfg.BatchCommitTickerDuration == nil {
-		kCfg.BatchCommitTickerDuration = &commitZero
 	}
 	if kCfg.ProducerBatchBytes == nil {
 		kCfg.ProducerBatchBytes = 1024 * 1024

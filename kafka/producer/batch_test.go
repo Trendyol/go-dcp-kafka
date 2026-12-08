@@ -15,6 +15,7 @@ import (
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
+	dcpConfig "github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/protocol"
@@ -123,7 +124,6 @@ func TestNewProducerValidationAndDefaultCompletion(t *testing.T) {
 
 	var nilProd *Producer
 	nilProd.StartBatch()
-	nilProd.StartCommitLoop()
 	nilProd.Produce(nil, time.Now(), nil, true)
 	nilProd.ProcessBatch(0, nil, nil, nil)
 	nilProd.Drain()
@@ -159,7 +159,8 @@ func TestAddMessagesDefersAckAndChunksByBytes(t *testing.T) {
 	}
 
 	// Exact limit for 2 messages: adding 2 keeps them in 1 batch, then flushes post-append.
-	b := newBatch(time.Second, 0, nil, 10, twoMsgLimit, 1, func() { committed.Add(1) }, nil)
+	b := newBatch(time.Second, nil, 10, twoMsgLimit, 1, func() { committed.Add(1) }, nil)
+	b.manualCommit = true
 	b.writerOverride = fw
 	defer b.Close()
 
@@ -195,7 +196,8 @@ func TestAddMessagesDefersAckAndChunksByBytes(t *testing.T) {
 func TestAddMessagesNoIdleCommitAndRebalance(t *testing.T) {
 	var commits atomic.Int32
 	fw := &fakeMessageWriter{}
-	b := newBatch(20*time.Millisecond, 0, nil, 10, 1024, 1, func() { commits.Add(1) }, nil)
+	b := newBatch(20*time.Millisecond, nil, 10, 1024, 1, func() { commits.Add(1) }, nil)
+	b.manualCommit = true
 	b.writerOverride = fw
 
 	b.FlushMessages()
@@ -221,8 +223,8 @@ func TestAddMessagesNoIdleCommitAndRebalance(t *testing.T) {
 	for acked.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if acked.Load() != 1 {
-		t.Fatalf("expected ticker flush to deliver and ack message")
+	if acked.Load() != 1 || commits.Load() != 1 {
+		t.Fatalf("expected ticker flush to deliver, ack, and commit message, got acked=%d commits=%d", acked.Load(), commits.Load())
 	}
 	b.Close()
 	b.Close() // idempotent
@@ -236,7 +238,7 @@ func TestProcessBatchSyncErrorHandlingAndMessageTooLargeRetry(t *testing.T) {
 				return fmt.Errorf("wrapped: %w", kafka.WriteErrors{nil, errors.New("bad msg")})
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 10, 1024*1024, 1, nil, sh)
+		b := newBatch(time.Second, nil, 10, 1024*1024, 1, nil, sh)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -277,7 +279,7 @@ func TestProcessBatchSyncErrorHandlingAndMessageTooLargeRetry(t *testing.T) {
 				return nil
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 10, 1024*1024, 1, nil, sh)
+		b := newBatch(time.Second, nil, 10, 1024*1024, 1, nil, sh)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -308,7 +310,7 @@ func TestProcessBatchSyncErrorHandlingAndMessageTooLargeRetry(t *testing.T) {
 				return errors.New("dial http://u:secret@broker:9092 refused")
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+		b := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -336,18 +338,30 @@ func TestProcessBatchSyncErrorHandlingAndMessageTooLargeRetry(t *testing.T) {
 		}
 	})
 
-	t.Run("All-skipped batch still acks and commits", func(t *testing.T) {
-		var acked, committed bool
-		b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
-		b.writerOverride = &fakeMessageWriter{}
-		defer b.Close()
+	t.Run("All-skipped batch acks in auto mode and commits only in manual mode", func(t *testing.T) {
+		var ackedAuto, committedAuto bool
+		bAuto := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
+		bAuto.writerOverride = &fakeMessageWriter{}
+		defer bAuto.Close()
 
-		b.ProcessBatch(3, func(int) (time.Time, []kafka.Message) {
+		bAuto.ProcessBatch(3, func(int) (time.Time, []kafka.Message) {
 			return time.Now(), nil
-		}, func() { acked = true }, func() { committed = true })
+		}, func() { ackedAuto = true }, func() { committedAuto = true })
+		if !ackedAuto || committedAuto {
+			t.Fatalf("auto mode: expected ack without commit, got acked=%v committed=%v", ackedAuto, committedAuto)
+		}
 
-		if !acked || !committed {
-			t.Fatalf("expected ack and commit for filtered batch, got acked=%v committed=%v", acked, committed)
+		var ackedManual, committedManual bool
+		bManual := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
+		bManual.manualCommit = true
+		bManual.writerOverride = &fakeMessageWriter{}
+		defer bManual.Close()
+
+		bManual.ProcessBatch(3, func(int) (time.Time, []kafka.Message) {
+			return time.Now(), nil
+		}, func() { ackedManual = true }, func() { committedManual = true })
+		if !ackedManual || !committedManual {
+			t.Fatalf("manual mode: expected ack and commit for filtered batch, got acked=%v committed=%v", ackedManual, committedManual)
 		}
 	})
 }
@@ -362,10 +376,9 @@ func TestShutdownCancellationDoesNotAckOrPanic(t *testing.T) {
 			return ctx.Err()
 		},
 	}
-	b := newBatch(time.Second, 50*time.Millisecond, nil, 10, 1024, 1, nil, sh)
+	b := newBatch(time.Second, nil, 10, 1024, 1, nil, sh)
 	b.shutdownDrainTimeout = 80 * time.Millisecond
 	b.writerOverride = fw
-	b.StartCommitLoop()
 
 	var acked atomic.Bool
 	done := make(chan struct{})
@@ -396,14 +409,15 @@ func TestShutdownCancellationDoesNotAckOrPanic(t *testing.T) {
 }
 
 func TestProducerWrappersAndShutdownCancelDuringOnError(t *testing.T) {
-	commitDur := 25 * time.Millisecond
 	cfg := &config.Connector{
+		Dcp: dcpConfig.Dcp{
+			Checkpoint: dcpConfig.Checkpoint{Type: "manual"},
+		},
 		Kafka: config.Kafka{
 			Brokers:                     []string{"127.0.0.1:1"},
 			ProducerBatchSize:           4,
 			ProducerBatchBytes:          1024,
 			ProducerBatchTickerDuration: 25 * time.Millisecond,
-			BatchCommitTickerDuration:   &commitDur,
 			ConcurrentRequest:           2,
 		},
 	}
@@ -417,7 +431,6 @@ func TestProducerWrappersAndShutdownCancelDuringOnError(t *testing.T) {
 	p.ProducerBatch.writerOverride = fw
 
 	p.StartBatch()
-	p.StartCommitLoop()
 	var acked atomic.Int32
 	p.Produce(&models.ListenerContext{Ack: func() { acked.Add(1) }}, time.Now(), []kafka.Message{{Topic: "t", Key: []byte("a")}}, true)
 	p.Produce(&models.ListenerContext{Ack: func() { acked.Add(1) }}, time.Now(), nil, true) // queued behind buffered "a"
@@ -425,8 +438,8 @@ func TestProducerWrappersAndShutdownCancelDuringOnError(t *testing.T) {
 	p.Produce(&models.ListenerContext{Ack: func() { acked.Add(1) }}, time.Now(), nil, true) // empty buffer -> immediate ack
 	p.FlushPendingCommit()
 
-	if acked.Load() != 3 || commits.Load() == 0 {
-		t.Fatalf("expected 3 acks and >=1 commit, got acked=%d commits=%d", acked.Load(), commits.Load())
+	if acked.Load() != 3 || commits.Load() != 2 {
+		t.Fatalf("expected 3 acks and 2 synchronous manual commits, got acked=%d commits=%d", acked.Load(), commits.Load())
 	}
 
 	// Exercise multi-slot pipelined chunking by byte limit.
@@ -458,7 +471,7 @@ func TestProducerWrappersAndShutdownCancelDuringOnError(t *testing.T) {
 			panic(fmt.Errorf("dlq canceled: %w", context.Canceled))
 		},
 	}
-	b2 = newBatch(time.Second, 0, nil, 10, 1024, 1, nil, sh2)
+	b2 = newBatch(time.Second, nil, 10, 1024, 1, nil, sh2)
 	b2.writerOverride = &fakeMessageWriter{
 		writeFn: func(_ context.Context, _ []kafka.Message) error {
 			return errors.New("initial write err")
@@ -498,7 +511,7 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 			b.Cancel()
 		},
 	}
-	b = newBatch(time.Second, 0, nil, 10, 1024, 1, nil, sh)
+	b = newBatch(time.Second, nil, 10, 1024, 1, nil, sh)
 	b.writerOverride = &fakeMessageWriter{
 		writeFn: func(_ context.Context, _ []kafka.Message) error {
 			return errors.New("broker write error")
@@ -517,7 +530,7 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 	b.Close()
 
 	// WriteTimeout in finite mode non-explicit shutdown must still latch as fatal.
-	bTimeout := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bTimeout := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	bTimeout.finiteMode = true
 	bTimeout.writerOverride = &fakeMessageWriter{
 		writeFn: func(_ context.Context, _ []kafka.Message) error {
@@ -535,7 +548,7 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 
 	// Non-finite shutdown (e.g. SIGTERM) treats DeadlineExceeded and all-shutdown WriteErrors as cancellation,
 	// while mixed WriteErrors containing a real broker error remain fatal.
-	bSigterm := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bSigterm := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	bSigterm.MarkShuttingDown()
 	if !bSigterm.isShutdownCancellation(kafka.WriteErrors{nil, context.DeadlineExceeded, context.Canceled}) {
 		t.Fatal("expected all-shutdown kafka.WriteErrors treated as cancellation")
@@ -546,7 +559,7 @@ func TestOnErrorCancelDoesNotAckAndSyncFatalRepanicsAfterStopping(t *testing.T) 
 	bSigterm.Close()
 
 	// Latched syncFatal re-panics on subsequent processBatchSync once stopping is cleared.
-	bRebal := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bRebal := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	bRebal.writerOverride = &fakeMessageWriter{
 		writeFn: func(_ context.Context, _ []kafka.Message) error {
 			return errors.New("rebalance straggler fatal")
@@ -671,7 +684,7 @@ func TestTotalSizeOfMessagesBoundsRecordBatchV2WireSize(t *testing.T) {
 	}
 	for _, conc := range []int{1, 4} {
 		fw := &fakeMessageWriter{}
-		b := newBatch(time.Second, 0, nil, 100, oneMiB, conc, nil, nil)
+		b := newBatch(time.Second, nil, 100, oneMiB, conc, nil, nil)
 		b.writerOverride = fw
 		b.ProcessBatch(len(pair), func(i int) (time.Time, []kafka.Message) {
 			return baseTime, []kafka.Message{pair[i]}
@@ -689,7 +702,7 @@ func TestTotalSizeOfMessagesBoundsRecordBatchV2WireSize(t *testing.T) {
 	}
 	// Verify AddMessages path as well.
 	fwAdd := &fakeMessageWriter{}
-	bAdd := newBatch(time.Second, 0, nil, 100, oneMiB, 1, nil, nil)
+	bAdd := newBatch(time.Second, nil, 100, oneMiB, 1, nil, nil)
 	bAdd.writerOverride = fwAdd
 	for _, msg := range pair {
 		bAdd.AddMessages(nil, []kafka.Message{msg}, baseTime, true)
@@ -744,7 +757,7 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 				return nil
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		b := newBatch(time.Second, nil, 100, 1024*1024, 1, nil, nil)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -806,7 +819,7 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 				return nil
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, h)
+		b := newBatch(time.Second, nil, 100, 1024*1024, 1, nil, h)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -848,7 +861,7 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 				return kafka.WriteErrors{kafka.MessageSizeTooLarge, kafka.MessageSizeTooLarge, errors.New("fatal")}
 			},
 		}
-		bMixed := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		bMixed := newBatch(time.Second, nil, 100, 1024*1024, 1, nil, nil)
 		bMixed.writerOverride = fwMixed
 		defer bMixed.Close()
 		func() {
@@ -876,7 +889,7 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 				return errs
 			},
 		}
-		bSingle := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, nil)
+		bSingle := newBatch(time.Second, nil, 100, 1024*1024, 1, nil, nil)
 		bSingle.writerOverride = fwSingle
 		defer bSingle.Close()
 		func() {
@@ -909,7 +922,7 @@ func TestBrokerMessageSizeTooLargeBisectsAndPreservesOrder(t *testing.T) {
 				return nil
 			},
 		}
-		b := newBatch(time.Second, 0, nil, 100, 1024*1024, 1, nil, h)
+		b := newBatch(time.Second, nil, 100, 1024*1024, 1, nil, h)
 		b.writerOverride = fw
 		defer b.Close()
 
@@ -945,7 +958,7 @@ func TestBatchExplicitCloseNilGuardsAndMetricsOverflow(t *testing.T) {
 	_ = nilBatch.SnapshotMetrics()
 
 	// MarkExplicitClose classifies os.ErrDeadlineExceeded and net.ErrClosed as shutdown cancellations.
-	b := newBatch(time.Second, 0, nil, 2, 1024, 1, nil, nil)
+	b := newBatch(time.Second, nil, 2, 1024, 1, nil, nil)
 	if b.isShutdownCancellation(os.ErrDeadlineExceeded) {
 		t.Fatal("expected DeadlineExceeded NOT treated as shutdown before explicit close")
 	}
@@ -971,7 +984,7 @@ func TestBatchExplicitCloseNilGuardsAndMetricsOverflow(t *testing.T) {
 	// AddMessages empty-slice ack paths (empty buffer vs non-empty buffer) and batchLimit chunking.
 	var acks atomic.Int32
 	fw := &fakeMessageWriter{}
-	bAdd := newBatch(time.Second, 0, nil, 2, 1024*1024, 1, nil, nil)
+	bAdd := newBatch(time.Second, nil, 2, 1024*1024, 1, nil, nil)
 	bAdd.writerOverride = fw
 	bAdd.AddMessages(&models.ListenerContext{Ack: func() { acks.Add(1) }}, nil, time.Now(), true)
 	if acks.Load() != 1 {
@@ -1018,7 +1031,7 @@ func TestBatchExplicitCloseNilGuardsAndMetricsOverflow(t *testing.T) {
 	bAdd.Close()
 
 	// Topic metric cardinality cap (>1000 unique topics overflows to "__other__") and future-timestamp latency clamp.
-	bMet := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	bMet := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	defer bMet.Close()
 	counts := make(map[string]int64, 1005)
 	for i := range 1005 {
@@ -1044,7 +1057,7 @@ func TestBatchExplicitCloseNilGuardsAndMetricsOverflow(t *testing.T) {
 func TestAcquireWriterExclusivePoolAndClose(t *testing.T) {
 	primary := &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}
 	var created atomic.Int32
-	b := newBatch(time.Second, 0, primary, 10, 1024, 4, nil, nil)
+	b := newBatch(time.Second, primary, 10, 1024, 4, nil, nil)
 	b.writerFactory = func() *kafka.Writer {
 		created.Add(1)
 		return &kafka.Writer{Addr: kafka.TCP("127.0.0.1:1")}
@@ -1123,7 +1136,7 @@ func TestDedicatedHandlerWriterCancelDialSplitOrderingAndPartialStats(t *testing
 	_ = p.Close()
 
 	// trySplitWriteErrors must refuse splitting when a later record for the same (topic, key) succeeded.
-	b := newBatch(time.Second, 0, nil, 10, 1024, 1, nil, nil)
+	b := newBatch(time.Second, nil, 10, 1024, 1, nil, nil)
 	msgs := []kafka.Message{
 		{Topic: "orders", Key: []byte("k1"), Value: []byte("old")},
 		{Topic: "orders", Key: []byte("k2"), Value: []byte("other")},
@@ -1163,7 +1176,7 @@ func TestDedicatedHandlerWriterCancelDialSplitOrderingAndPartialStats(t *testing
 	b.Close()
 
 	// rotateFullSlot panic during submit must NOT double-recycle the same *batchSlot.
-	bp := newBatch(time.Second, 0, nil, 1, 1024, 2, nil, nil)
+	bp := newBatch(time.Second, nil, 1, 1024, 2, nil, nil)
 	bp.pipeline.mu.Lock()
 	bp.pipeline.fatalErr = errors.New("prior async fatal")
 	bp.pipeline.mu.Unlock()
@@ -1196,4 +1209,84 @@ func TestDedicatedHandlerWriterCancelDialSplitOrderingAndPartialStats(t *testing
 	}
 	bp.pipeline.mu.Unlock()
 	bp.Close()
+}
+
+func TestCheckpointCommitModesAutoAndManual(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cpType     string
+		wantManual bool
+	}{
+		{name: "default empty is auto", cpType: "", wantManual: false},
+		{name: "explicit auto", cpType: "auto", wantManual: false},
+		{name: "trimmed uppercase auto", cpType: " AUTO ", wantManual: false},
+		{name: "explicit manual", cpType: "manual", wantManual: true},
+		{name: "trimmed mixed-case manual", cpType: " Manual ", wantManual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, conc := range []int{1, 2} {
+				var defaultCommits, batchCommits, acks atomic.Int32
+				var writeDone atomic.Bool
+				cfg := &config.Connector{
+					Dcp: dcpConfig.Dcp{
+						Checkpoint: dcpConfig.Checkpoint{Type: tc.cpType},
+					},
+					Kafka: config.Kafka{
+						Brokers:            []string{"127.0.0.1:1"},
+						ProducerBatchSize:  4,
+						ProducerBatchBytes: 1024,
+						ConcurrentRequest:  conc,
+					},
+				}
+				p, err := NewProducer(stubClient{}, cfg, func() { defaultCommits.Add(1) }, nil, nil)
+				if err != nil {
+					t.Fatalf("NewProducer: %v", err)
+				}
+				if p.ProducerBatch.manualCommit != tc.wantManual {
+					t.Fatalf("conc=%d: expected manualCommit=%v, got %v", conc, tc.wantManual, p.ProducerBatch.manualCommit)
+				}
+				p.ProducerBatch.writerOverride = &fakeMessageWriter{
+					writeFn: func(_ context.Context, _ []kafka.Message) error {
+						writeDone.Store(true)
+						return nil
+					},
+				}
+
+				// Batch 1 with explicit commitFn; Batch 2 with nil commitFn (falls back to dcpCheckpointCommit in manual mode).
+				p.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+					return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k1")}}
+				}, func() { acks.Add(1) }, func() { batchCommits.Add(1) })
+				p.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+					return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k2")}}
+				}, func() { acks.Add(1) }, nil)
+				p.Drain()
+
+				// ForceCommit still drains synchronously in both auto and manual modes.
+				writeDone.Store(false)
+				p.SetForceCommit(true)
+				p.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+					return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k3")}}
+				}, func() { acks.Add(1) }, func() { batchCommits.Add(1) })
+				if !writeDone.Load() || acks.Load() != 3 {
+					t.Fatalf("conc=%d: expected synchronous drain under forceCommit, writeDone=%v acks=%d",
+						conc, writeDone.Load(), acks.Load())
+				}
+
+				// Simulate pending uncommitted ack and verify FlushPendingCommit is a no-op in auto mode.
+				p.ProducerBatch.hasUncommittedAcks.Store(true)
+				p.FlushPendingCommit()
+				_ = p.Close()
+
+				if tc.wantManual {
+					if batchCommits.Load() != 2 || defaultCommits.Load() != 2 {
+						t.Fatalf("conc=%d manual: expected batchCommits=2 defaultCommits=2, got batch=%d default=%d",
+							conc, batchCommits.Load(), defaultCommits.Load())
+					}
+				} else if batchCommits.Load() != 0 || defaultCommits.Load() != 0 {
+					t.Fatalf("conc=%d auto: expected 0 commits, got batch=%d default=%d",
+						conc, batchCommits.Load(), defaultCommits.Load())
+				}
+			}
+		})
+	}
 }

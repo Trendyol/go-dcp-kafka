@@ -2,7 +2,7 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Trendyol/go-dcp-kafka/badge)](https://scorecard.dev/viewer/?uri=github.com/Trendyol/go-dcp-kafka) [![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/Trendyol/go-dcp-kafka/badges/coverage.json)](https://github.com/Trendyol/go-dcp-kafka/actions/workflows/build.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/Trendyol/go-dcp-kafka.svg)](https://pkg.go.dev/github.com/Trendyol/go-dcp-kafka) [![Go Report Card](https://goreportcard.com/badge/github.com/Trendyol/go-dcp-kafka)](https://goreportcard.com/report/github.com/Trendyol/go-dcp-kafka)
 
-Go alternative to [Kafka Connect Couchbase](https://github.com/couchbase/kafka-connect-couchbase), powered by [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once manual checkpoints).
+Go alternative to [Kafka Connect Couchbase](https://github.com/couchbase/kafka-connect-couchbase), powered by [go-dcp](https://github.com/Trendyol/go-dcp) (`BatchConsumer`, at-least-once checkpoints).
 
 Migrating from Java `kafka-connect-couchbase` without a full refeed? See the [migration guide](docs/migration-from-kafka-connect-couchbase.md).
 
@@ -79,7 +79,7 @@ Examples: [Struct Config](example/struct-config/main.go) · [Simple File Config]
 
 ## Configuration
 
-See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` is enforced to `"manual"` and unset `dcp.config.priority` defaults to `"high"`.
+See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for DCP settings. YAML files support `${ENV_VAR}` expansion. `checkpoint.type` defaults to `"auto"` (native `go-dcp` `checkpoint.interval`, default `60s`, plus synchronous saves on rebalance and shutdown); set `checkpoint.type: manual` to commit synchronously after every flushed batch. Unset `dcp.config.priority` defaults to `"high"`.
 
 ### Kafka (`kafka.*`)
 
@@ -90,7 +90,6 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for
 | `producerBatchSize` | int | `2000` | Max messages per produce batch (`1..1,000,000`). |
 | `producerBatchBytes` | int / string | `1mb` | Max estimated RecordBatch v2 size (max `1 GiB`; oversized batches bisect automatically). |
 | `producerBatchTickerDuration` | duration | `1s` | Max wait before flushing a partial batch. |
-| `batchCommitTickerDuration` | *duration | `5s` | Periodic checkpoint commit interval (`0s` = commit every flush). |
 | `concurrentRequest` | int | `4` | Max in-flight produce batches (`1..1024`; `1` = synchronous). |
 | `producerMaxAttempts` | int | `math.MaxInt` | Max delivery attempts per produce call. |
 | `readTimeout` / `writeTimeout` | duration | `30s` / `30s` | Kafka socket read/write timeouts. |

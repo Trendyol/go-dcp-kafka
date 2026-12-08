@@ -267,6 +267,7 @@ func TestKafkaMetadataRoundRobinKeyAffinityReadOnlyAndClear(t *testing.T) {
 			Balancer:               "RoundRobin",
 			ProducerBatchSize:      1,
 		})
+		cfg.Dcp.Checkpoint.Type = "manual"
 		cfg.Dcp.Metadata = dcpConfig.Metadata{
 			Type:     dcpkafka.MetadataTypeKafka,
 			ReadOnly: readOnly,
