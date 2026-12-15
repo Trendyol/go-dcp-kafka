@@ -5,7 +5,7 @@ go 1.26.0
 replace github.com/Trendyol/go-dcp-kafka => ../../.
 
 require (
-	github.com/Trendyol/go-dcp v1.4.3
+	github.com/Trendyol/go-dcp v1.4.5
 	github.com/Trendyol/go-dcp-kafka v0.0.0
 	github.com/couchbase/gocbcore/v10 v10.10.1
 	github.com/prometheus/client_golang v1.25.0
