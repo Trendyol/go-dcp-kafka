@@ -5,7 +5,7 @@ go 1.26.0
 replace github.com/Trendyol/go-dcp-kafka => ./../..
 
 require (
-	github.com/Trendyol/go-dcp v1.4.3
+	github.com/Trendyol/go-dcp v1.4.5
 	github.com/Trendyol/go-dcp-kafka v0.0.0
 )
 
