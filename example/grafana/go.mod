@@ -6,7 +6,7 @@ replace github.com/Trendyol/go-dcp-kafka => ../../.
 
 require (
 	github.com/Trendyol/go-dcp-kafka v0.0.0
-	github.com/couchbase/gocb/v2 v2.13.0
+	github.com/couchbase/gocb/v2 v2.13.1
 )
 
 require (
