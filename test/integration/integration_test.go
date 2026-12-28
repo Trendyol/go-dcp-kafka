@@ -111,6 +111,7 @@ func TestTravelSampleAndMetrics(t *testing.T) {
 		"cbgo_kafka_connector_batch_split_total",
 		"cbgo_kafka_connector_produce_error_total",
 		"cbgo_kafka_connector_event_skipped_total",
+		"cbgo_kafka_connector_message_skipped_total",
 		"cbgo_kafka_connector_pipeline_slot_wait_total",
 		"cbgo_kafka_connector_pipeline_key_conflict_wait_total",
 		"cbgo_kafka_connector_rejection_log_total",

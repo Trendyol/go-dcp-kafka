@@ -222,8 +222,17 @@ func TestRejectionLogMarshaledPayloadBoundedUnderJSONEscaping(t *testing.T) {
 		t.Fatalf("invalid large UTF-8 truncation: %q", largeCut)
 	}
 
-	// OnSuccess is a safe no-op; writeTimeout respects configured WriteTimeout.
+	// OnSuccess/OnBeforeProduce/OnAfterProduce are safe no-ops; BatchItem.MarkSkipped handles nil safely.
 	h.OnSuccess(&SinkResponseHandlerContext{})
+	h.OnBeforeProduce(&SinkResponseHandlerProduceContext{})
+	h.OnAfterProduce(&SinkResponseHandlerProduceContext{})
+	var nilItem *BatchItem
+	nilItem.MarkSkipped()
+	item := &BatchItem{Message: &message.KafkaMessage{Topic: "orders"}}
+	item.MarkSkipped()
+	if !item.IsSkipped {
+		t.Fatal("expected BatchItem.MarkSkipped to set IsSkipped=true")
+	}
 	if h.writeTimeout() != defaultRejectionLogTimeout {
 		t.Fatalf("expected default writeTimeout, got %v", h.writeTimeout())
 	}

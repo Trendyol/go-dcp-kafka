@@ -44,6 +44,10 @@ type sinkResponseHandler struct{}
 
 func (s *sinkResponseHandler) OnInit(_ *kafka.SinkResponseHandlerInitContext) {}
 
+func (s *sinkResponseHandler) OnBeforeProduce(_ *kafka.SinkResponseHandlerProduceContext) {}
+
+func (s *sinkResponseHandler) OnAfterProduce(_ *kafka.SinkResponseHandlerProduceContext) {}
+
 func (s *sinkResponseHandler) OnSuccess(ctx *kafka.SinkResponseHandlerContext) {
 	fmt.Printf("OnSuccess %s\n", string(ctx.Message.Value))
 }

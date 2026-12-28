@@ -105,6 +105,7 @@ type MetricSnapshot struct {
 	ErrorCanceledTotal           uint64
 	ErrorOtherTotal              uint64
 	EventSkippedTotal            uint64
+	MessageSkippedTotal          uint64
 	PipelineSlotWaitTotal        uint64
 	PipelineKeyConflictWaitTotal uint64
 	RejectionLogSuccessTotal     uint64
@@ -418,6 +419,7 @@ func (b *Batch) SnapshotMetrics() MetricSnapshot {
 	snap.ErrorCanceledTotal = b.errCanceledTotal.Load()
 	snap.ErrorOtherTotal = b.errOtherTotal.Load()
 	snap.EventSkippedTotal = b.eventSkippedTotal.Load()
+	snap.MessageSkippedTotal = b.messageSkippedTotal.Load()
 	if lastNs := b.lastProduceTimeUnixNano.Load(); lastNs > 0 {
 		snap.LastProduceTimestampSec = float64(lastNs) / float64(time.Second)
 	}
