@@ -585,8 +585,10 @@ func (f *failingSinkHandler) OnInit(_ *kafka.SinkResponseHandlerInitContext) {
 		panic(f.initErr)
 	}
 }
-func (*failingSinkHandler) OnSuccess(_ *kafka.SinkResponseHandlerContext) {}
-func (*failingSinkHandler) OnError(_ *kafka.SinkResponseHandlerContext)   {}
+func (*failingSinkHandler) OnSuccess(_ *kafka.SinkResponseHandlerContext)              {}
+func (*failingSinkHandler) OnError(_ *kafka.SinkResponseHandlerContext)                {}
+func (*failingSinkHandler) OnBeforeProduce(_ *kafka.SinkResponseHandlerProduceContext) {}
+func (*failingSinkHandler) OnAfterProduce(_ *kafka.SinkResponseHandlerProduceContext)  {}
 
 func TestNewConnectorWiringSubstitutionAndRollback(t *testing.T) {
 	baseCfg := func() *config.Connector {

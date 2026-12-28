@@ -15,6 +15,7 @@ import (
 
 	"github.com/Trendyol/go-dcp-kafka/config"
 	gKafka "github.com/Trendyol/go-dcp-kafka/kafka"
+	"github.com/Trendyol/go-dcp-kafka/kafka/message"
 	dcpConfig "github.com/Trendyol/go-dcp/config"
 	"github.com/Trendyol/go-dcp/models"
 	"github.com/segmentio/kafka-go"
@@ -56,12 +57,15 @@ func (f *fakeMessageWriter) recordedBatches() [][]kafka.Message {
 }
 
 type recordingSinkHandler struct {
-	mu        sync.Mutex
-	initCalls int
-	initPanic any
-	successes []string
-	errors    []string
-	onErrFn   func(ctx *gKafka.SinkResponseHandlerContext)
+	mu          sync.Mutex
+	initCalls   int
+	initPanic   any
+	successes   []string
+	errors      []string
+	onErrFn     func(ctx *gKafka.SinkResponseHandlerContext)
+	onSuccessFn func(ctx *gKafka.SinkResponseHandlerContext)
+	onBeforeFn  func(ctx *gKafka.SinkResponseHandlerProduceContext)
+	onAfterFn   func(ctx *gKafka.SinkResponseHandlerProduceContext)
 }
 
 func (r *recordingSinkHandler) OnInit(_ *gKafka.SinkResponseHandlerInitContext) {
@@ -72,6 +76,9 @@ func (r *recordingSinkHandler) OnInit(_ *gKafka.SinkResponseHandlerInitContext) 
 }
 
 func (r *recordingSinkHandler) OnSuccess(ctx *gKafka.SinkResponseHandlerContext) {
+	if r.onSuccessFn != nil {
+		r.onSuccessFn(ctx)
+	}
 	r.mu.Lock()
 	r.successes = append(r.successes, string(ctx.Message.Key))
 	r.mu.Unlock()
@@ -84,6 +91,18 @@ func (r *recordingSinkHandler) OnError(ctx *gKafka.SinkResponseHandlerContext) {
 	r.mu.Lock()
 	r.errors = append(r.errors, string(ctx.Message.Key))
 	r.mu.Unlock()
+}
+
+func (r *recordingSinkHandler) OnBeforeProduce(ctx *gKafka.SinkResponseHandlerProduceContext) {
+	if r.onBeforeFn != nil {
+		r.onBeforeFn(ctx)
+	}
+}
+
+func (r *recordingSinkHandler) OnAfterProduce(ctx *gKafka.SinkResponseHandlerProduceContext) {
+	if r.onAfterFn != nil {
+		r.onAfterFn(ctx)
+	}
 }
 
 type stubClient struct {
@@ -1114,8 +1133,10 @@ type captureInitHandler struct {
 func (h *captureInitHandler) OnInit(ctx *gKafka.SinkResponseHandlerInitContext) {
 	h.writer = ctx.Writer
 }
-func (*captureInitHandler) OnSuccess(*gKafka.SinkResponseHandlerContext) {}
-func (*captureInitHandler) OnError(*gKafka.SinkResponseHandlerContext)   {}
+func (*captureInitHandler) OnSuccess(*gKafka.SinkResponseHandlerContext)              {}
+func (*captureInitHandler) OnError(*gKafka.SinkResponseHandlerContext)                {}
+func (*captureInitHandler) OnBeforeProduce(*gKafka.SinkResponseHandlerProduceContext) {}
+func (*captureInitHandler) OnAfterProduce(*gKafka.SinkResponseHandlerProduceContext)  {}
 
 func TestDedicatedHandlerWriterCancelDialSplitOrderingAndPartialStats(t *testing.T) {
 	cfg := &config.Connector{Kafka: config.Kafka{Brokers: []string{"127.0.0.1:1"}}}
@@ -1289,4 +1310,404 @@ func TestCheckpointCommitModesAutoAndManual(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSinkResponseHandlerProduceLifecycleSkipMutateAndConcurrency(t *testing.T) {
+	t.Run("lifecycle order, partial skip, mutation, and re-chunking on expansion", func(t *testing.T) {
+		for _, conc := range []int{1, 4} {
+			var orderMu sync.Mutex
+			var events []string
+			var afterItems []*gKafka.BatchItem
+			evTime := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+			sh := &recordingSinkHandler{
+				onBeforeFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+					if ctx.Context == nil {
+						t.Error("expected non-nil Context in OnBeforeProduce")
+					}
+					orderMu.Lock()
+					events = append(events, "before")
+					orderMu.Unlock()
+
+					for _, item := range ctx.BatchItems {
+						switch string(item.Message.Key) {
+						case "skip-me":
+							item.MarkSkipped()
+						case "k1":
+							item.Message.Topic = "enriched-orders"
+							item.Message.Value = make([]byte, 300)
+							item.Message.Headers = []kafka.Header{{Key: "x-enriched", Value: []byte("1")}}
+							item.Message.EventTime = evTime
+						case "k2":
+							item.Message.Value = make([]byte, 300)
+						}
+					}
+					// Append a nil BatchItem and a BatchItem with nil Message to verify defensive handling.
+					ctx.BatchItems = append(ctx.BatchItems, nil, &gKafka.BatchItem{})
+				},
+				onSuccessFn: func(ctx *gKafka.SinkResponseHandlerContext) {
+					if ctx.Context == nil {
+						t.Error("expected non-nil Context in OnSuccess")
+					}
+					orderMu.Lock()
+					events = append(events, "success:"+string(ctx.Message.Key))
+					orderMu.Unlock()
+				},
+				onAfterFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+					if ctx.Context == nil {
+						t.Error("expected non-nil Context in OnAfterProduce")
+					}
+					orderMu.Lock()
+					events = append(events, "after")
+					afterItems = ctx.BatchItems
+					orderMu.Unlock()
+				},
+			}
+
+			fw := &fakeMessageWriter{
+				writeFn: func(_ context.Context, msgs []kafka.Message) error {
+					orderMu.Lock()
+					events = append(events, fmt.Sprintf("write:%d", len(msgs)))
+					orderMu.Unlock()
+					return nil
+				},
+			}
+
+			// Batch byte limit of 500 fits all 3 small inputs initially, then expanding k1 and k2 to 300B each
+			// forces re-chunking into 2 writes while invoking OnBeforeProduce and OnAfterProduce exactly once.
+			b := newBatch(time.Second, nil, 10, 500, conc, nil, sh)
+			b.writerOverride = fw
+			defer b.Close()
+
+			var acked atomic.Bool
+			b.ProcessBatch(3, func(i int) (time.Time, []kafka.Message) {
+				keys := []string{"k1", "skip-me", "k2"}
+				return evTime, []kafka.Message{{Topic: "orders", Key: []byte(keys[i]), Value: []byte("small")}}
+			}, func() { acked.Store(true) }, nil)
+			b.Drain()
+
+			if !acked.Load() {
+				t.Fatalf("conc=%d: expected batch acked", conc)
+			}
+			batches := fw.recordedBatches()
+			if len(batches) != 2 || len(batches[0]) != 1 || len(batches[1]) != 1 {
+				t.Fatalf("conc=%d: expected expansion re-chunked into 2 single-msg writes, got %d batches", conc, len(batches))
+			}
+			if batches[0][0].Topic != "enriched-orders" || string(batches[0][0].Key) != "k1" ||
+				len(batches[0][0].Value) != 300 || len(batches[0][0].Headers) != 1 ||
+				!batches[0][0].Time.Equal(evTime) {
+				t.Fatalf("conc=%d: mutated message fields were not propagated: %+v", conc, batches[0][0])
+			}
+			if string(batches[1][0].Key) != "k2" || len(batches[1][0].Value) != 300 {
+				t.Fatalf("conc=%d: unexpected second chunk message: %+v", conc, batches[1][0])
+			}
+
+			wantEvents := []string{"before", "write:1", "success:k1", "write:1", "success:k2", "after"}
+			if !slices.Equal(events, wantEvents) {
+				t.Fatalf("conc=%d: unexpected lifecycle order: got %v want %v", conc, events, wantEvents)
+			}
+			if len(afterItems) != 5 || !afterItems[1].IsSkipped {
+				t.Fatalf("conc=%d: expected OnAfterProduce to retain skipped item state, got len=%d", conc, len(afterItems))
+			}
+			snap := b.SnapshotMetrics()
+			if snap.MessageSkippedTotal != 1 || snap.BatchRequestSuccessTotal != 2 {
+				t.Fatalf("conc=%d: unexpected metrics: skipped=%d okReqs=%d",
+					conc, snap.MessageSkippedTotal, snap.BatchRequestSuccessTotal)
+			}
+		}
+	})
+
+	t.Run("all items skipped avoids Kafka write but still runs OnAfterProduce and acks", func(t *testing.T) {
+		var beforeCalls, afterCalls atomic.Int32
+		sh := &recordingSinkHandler{
+			onBeforeFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+				beforeCalls.Add(1)
+				for _, item := range ctx.BatchItems {
+					item.MarkSkipped()
+				}
+			},
+			onAfterFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+				afterCalls.Add(1)
+				for _, item := range ctx.BatchItems {
+					if !item.IsSkipped {
+						t.Error("expected all items marked skipped in OnAfterProduce")
+					}
+				}
+			},
+		}
+		fw := &fakeMessageWriter{}
+		b := newBatch(time.Second, nil, 10, 4096, 2, nil, sh)
+		b.writerOverride = fw
+		defer b.Close()
+
+		var acked atomic.Bool
+		b.ProcessBatch(3, func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "orders", Key: []byte(fmt.Sprintf("k%d", i))}}
+		}, func() { acked.Store(true) }, nil)
+		b.Drain()
+
+		if !acked.Load() {
+			t.Fatal("expected all-skipped batch to be acked")
+		}
+		if len(fw.recordedBatches()) != 0 {
+			t.Fatalf("expected 0 Kafka writes when all items skipped, got %d", len(fw.recordedBatches()))
+		}
+		if beforeCalls.Load() != 1 || afterCalls.Load() != 1 {
+			t.Fatalf("expected 1 before and 1 after call, got before=%d after=%d", beforeCalls.Load(), afterCalls.Load())
+		}
+		snap := b.SnapshotMetrics()
+		if snap.MessageSkippedTotal != 3 || snap.BatchRequestSuccessTotal != 0 {
+			t.Fatalf("unexpected metrics for all-skipped batch: skipped=%d reqs=%d",
+				snap.MessageSkippedTotal, snap.BatchRequestSuccessTotal)
+		}
+	})
+
+	t.Run("MessageSizeTooLarge bisection calls OnBeforeProduce and OnAfterProduce once", func(t *testing.T) {
+		var beforeCalls, afterCalls atomic.Int32
+		sh := &recordingSinkHandler{
+			onBeforeFn: func(_ *gKafka.SinkResponseHandlerProduceContext) { beforeCalls.Add(1) },
+			onAfterFn:  func(_ *gKafka.SinkResponseHandlerProduceContext) { afterCalls.Add(1) },
+		}
+		fw := &fakeMessageWriter{
+			writeFn: func(_ context.Context, msgs []kafka.Message) error {
+				if len(msgs) > 1 {
+					errs := make(kafka.WriteErrors, len(msgs))
+					for i := range errs {
+						errs[i] = kafka.MessageSizeTooLarge
+					}
+					return errs
+				}
+				return nil
+			},
+		}
+		b := newBatch(time.Second, nil, 10, 1024*1024, 1, nil, sh)
+		b.writerOverride = fw
+		defer b.Close()
+
+		b.ProcessBatch(2, func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k%d", i))}}
+		}, nil, nil)
+
+		if beforeCalls.Load() != 1 || afterCalls.Load() != 1 {
+			t.Fatalf("expected 1 before and 1 after across bisection, got before=%d after=%d",
+				beforeCalls.Load(), afterCalls.Load())
+		}
+		if len(sh.successes) != 2 {
+			t.Fatalf("expected 2 successes after split, got %v", sh.successes)
+		}
+	})
+
+	t.Run("panic and cancellation in OnBeforeProduce and OnAfterProduce", func(t *testing.T) {
+		// Panic in OnBeforeProduce skips write, OnAfterProduce, and ack.
+		var afterCalled atomic.Bool
+		fw := &fakeMessageWriter{}
+		shPanic := &recordingSinkHandler{
+			onBeforeFn: func(_ *gKafka.SinkResponseHandlerProduceContext) { panic("before boom") },
+			onAfterFn:  func(_ *gKafka.SinkResponseHandlerProduceContext) { afterCalled.Store(true) },
+		}
+		bPanic := newBatch(time.Second, nil, 10, 4096, 1, nil, shPanic)
+		bPanic.writerOverride = fw
+		defer bPanic.Close()
+
+		var acked bool
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic propagated from OnBeforeProduce")
+				}
+			}()
+			bPanic.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+				return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k")}}
+			}, func() { acked = true }, nil)
+		}()
+		if acked || afterCalled.Load() || len(fw.recordedBatches()) != 0 {
+			t.Fatalf("expected no write, no OnAfterProduce, and no ack on panic")
+		}
+
+		// Shutdown cancellation inside OnBeforeProduce aborts without write, OnAfterProduce, ack, or fatal.
+		var bCancelBefore *Batch
+		var afterCancelBefore atomic.Bool
+		fwCancelBefore := &fakeMessageWriter{}
+		shCancelBefore := &recordingSinkHandler{
+			onBeforeFn: func(_ *gKafka.SinkResponseHandlerProduceContext) { bCancelBefore.Cancel() },
+			onAfterFn:  func(_ *gKafka.SinkResponseHandlerProduceContext) { afterCancelBefore.Store(true) },
+		}
+		bCancelBefore = newBatch(time.Second, nil, 10, 4096, 1, nil, shCancelBefore)
+		bCancelBefore.writerOverride = fwCancelBefore
+		defer bCancelBefore.Close()
+
+		var ackCancelBefore bool
+		bCancelBefore.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k")}}
+		}, func() { ackCancelBefore = true }, nil)
+		if ackCancelBefore || afterCancelBefore.Load() || len(fwCancelBefore.recordedBatches()) != 0 || bCancelBefore.TakeFatalErr() != nil {
+			t.Fatal("expected clean shutdown abort when canceled in OnBeforeProduce")
+		}
+
+		// Shutdown cancellation inside OnAfterProduce prevents ack without latching fatal.
+		var bCancelAfter *Batch
+		shCancelAfter := &recordingSinkHandler{
+			onAfterFn: func(_ *gKafka.SinkResponseHandlerProduceContext) { bCancelAfter.Cancel() },
+		}
+		bCancelAfter = newBatch(time.Second, nil, 10, 4096, 1, nil, shCancelAfter)
+		bCancelAfter.writerOverride = &fakeMessageWriter{}
+		defer bCancelAfter.Close()
+
+		var ackCancelAfter bool
+		bCancelAfter.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k")}}
+		}, func() { ackCancelAfter = true }, nil)
+		if ackCancelAfter || bCancelAfter.TakeFatalErr() != nil {
+			t.Fatal("expected clean shutdown abort without ack when canceled in OnAfterProduce")
+		}
+	})
+
+	t.Run("concurrent OnBeforeProduce and OnAfterProduce with retained BatchItems safety", func(t *testing.T) {
+		var inFlight, maxInFlight atomic.Int32
+		var retainedMu sync.Mutex
+		var retained [][]*gKafka.BatchItem
+		release := make(chan struct{})
+		reachedTwo := make(chan struct{})
+		var reachedOnce sync.Once
+
+		sh := &recordingSinkHandler{
+			onBeforeFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if cur >= 2 {
+					reachedOnce.Do(func() { close(reachedTwo) })
+				}
+				<-release
+				inFlight.Add(-1)
+
+				for _, item := range ctx.BatchItems {
+					item.Message.Value = append([]byte("v:"), item.Message.Key...)
+				}
+				retainedMu.Lock()
+				retained = append(retained, ctx.BatchItems)
+				retainedMu.Unlock()
+			},
+		}
+		fw := &fakeMessageWriter{}
+		b := newBatch(time.Second, nil, 1, 4096, 4, nil, sh)
+		b.writerOverride = fw
+		defer b.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			b.ProcessBatch(8, func(i int) (time.Time, []kafka.Message) {
+				return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k-%d", i)), Value: []byte("orig")}}
+			}, nil, nil)
+			b.Drain()
+		}()
+
+		select {
+		case <-reachedTwo:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("expected concurrent OnBeforeProduce invocations across pipeline slots")
+		}
+		close(release)
+		<-done
+
+		if maxInFlight.Load() < 2 {
+			t.Fatalf("expected >= 2 concurrent OnBeforeProduce calls, got %d", maxInFlight.Load())
+		}
+		// Verify retained BatchItems stayed intact and isolated across slot resets.
+		if len(retained) != 8 {
+			t.Fatalf("expected 8 retained batches, got %d", len(retained))
+		}
+		for _, batchItems := range retained {
+			if len(batchItems) != 1 || batchItems[0] == nil || batchItems[0].Message == nil {
+				t.Fatalf("corrupted retained BatchItem: %+v", batchItems)
+			}
+			want := "v:" + string(batchItems[0].Message.Key)
+			if string(batchItems[0].Message.Value) != want {
+				t.Fatalf("retained BatchItem value mutated across reset: got %q want %q",
+					string(batchItems[0].Message.Value), want)
+			}
+		}
+	})
+
+	t.Run("batchLimit re-chunking, batchInFlight released before OnAfterProduce, error path, and OnSuccess cancel", func(t *testing.T) {
+		// Appending items in OnBeforeProduce beyond batchLimit re-chunks cleanly in FIFO order,
+		// and batchInFlight is already 0 when OnAfterProduce executes.
+		var inFlightAtAfter atomic.Int64
+		inFlightAtAfter.Store(-1)
+		var bLimit *Batch
+		shLimit := &recordingSinkHandler{
+			onBeforeFn: func(ctx *gKafka.SinkResponseHandlerProduceContext) {
+				ctx.BatchItems = append(ctx.BatchItems,
+					&gKafka.BatchItem{Message: &message.KafkaMessage{Topic: "t", Key: []byte("k2")}},
+					&gKafka.BatchItem{Message: &message.KafkaMessage{Topic: "t", Key: []byte("k3")}},
+				)
+			},
+			onAfterFn: func(_ *gKafka.SinkResponseHandlerProduceContext) {
+				inFlightAtAfter.Store(bLimit.batchInFlight.Load())
+			},
+		}
+		fwLimit := &fakeMessageWriter{}
+		bLimit = newBatch(time.Second, nil, 2, 1024*1024, 1, nil, shLimit)
+		bLimit.writerOverride = fwLimit
+		defer bLimit.Close()
+
+		bLimit.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k1")}}
+		}, nil, nil)
+
+		batches := fwLimit.recordedBatches()
+		if len(batches) != 2 || len(batches[0]) != 2 || len(batches[1]) != 1 ||
+			string(batches[0][0].Key) != "k1" || string(batches[0][1].Key) != "k2" || string(batches[1][0].Key) != "k3" {
+			t.Fatalf("expected FIFO re-chunking by batchLimit=2, got %+v", batches)
+		}
+		if inFlightAtAfter.Load() != 0 {
+			t.Fatalf("expected batchInFlight==0 inside OnAfterProduce, got %d", inFlightAtAfter.Load())
+		}
+
+		// Handled write error still calls OnError followed by OnAfterProduce.
+		var errEvents []string
+		shErr := &recordingSinkHandler{
+			onBeforeFn: func(_ *gKafka.SinkResponseHandlerProduceContext) { errEvents = append(errEvents, "before") },
+			onErrFn:    func(_ *gKafka.SinkResponseHandlerContext) { errEvents = append(errEvents, "error") },
+			onAfterFn:  func(_ *gKafka.SinkResponseHandlerProduceContext) { errEvents = append(errEvents, "after") },
+		}
+		bErr := newBatch(time.Second, nil, 10, 4096, 1, nil, shErr)
+		bErr.writerOverride = &fakeMessageWriter{
+			writeFn: func(_ context.Context, _ []kafka.Message) error {
+				return kafka.WriteErrors{errors.New("broker reject")}
+			},
+		}
+		defer bErr.Close()
+		bErr.ProcessBatch(1, func(int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte("k1")}}
+		}, nil, nil)
+		if !slices.Equal(errEvents, []string{"before", "error", "after"}) {
+			t.Fatalf("unexpected error lifecycle order: %v", errEvents)
+		}
+
+		// Shutdown cancel inside OnSuccess skips OnAfterProduce, skips ack, and latches no fatal.
+		var bCancelOk *Batch
+		var afterCancelOk atomic.Bool
+		shCancelOk := &recordingSinkHandler{
+			onSuccessFn: func(_ *gKafka.SinkResponseHandlerContext) { bCancelOk.Cancel() },
+			onAfterFn:   func(_ *gKafka.SinkResponseHandlerProduceContext) { afterCancelOk.Store(true) },
+		}
+		bCancelOk = newBatch(time.Second, nil, 10, 4096, 1, nil, shCancelOk)
+		bCancelOk.writerOverride = &fakeMessageWriter{}
+		defer bCancelOk.Close()
+		var ackCancelOk bool
+		bCancelOk.ProcessBatch(2, func(i int) (time.Time, []kafka.Message) {
+			return time.Now(), []kafka.Message{{Topic: "t", Key: []byte(fmt.Sprintf("k%d", i))}}
+		}, func() { ackCancelOk = true }, nil)
+		if ackCancelOk || afterCancelOk.Load() || len(shCancelOk.successes) != 1 || bCancelOk.TakeFatalErr() != nil {
+			t.Fatalf("expected clean abort when canceled in OnSuccess: ack=%v after=%v ok=%d fatal=%v",
+				ackCancelOk, afterCancelOk.Load(), len(shCancelOk.successes), bCancelOk.TakeFatalErr())
+		}
+	})
 }

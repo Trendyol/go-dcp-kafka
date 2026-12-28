@@ -91,6 +91,7 @@ type Batch struct {
 	errCanceledTotal           atomic.Uint64
 	errOtherTotal              atomic.Uint64
 	eventSkippedTotal          atomic.Uint64
+	messageSkippedTotal        atomic.Uint64
 	flushLock                  sync.Mutex
 	commitMu                   sync.Mutex
 	loopMu                     sync.Mutex
@@ -1281,13 +1282,96 @@ func (b *Batch) handleFlushError(
 	panic(fmt.Errorf("batch producer flush error: %w", err))
 }
 
-func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
-	if b.requestContext().Err() != nil {
-		return true
+func buildBatchItems(msgs []kafka.Message) []*gKafka.BatchItem {
+	items := make([]*gKafka.BatchItem, len(msgs))
+	backingItems := make([]gKafka.BatchItem, len(msgs))
+	backingMsgs := make([]message.KafkaMessage, len(msgs))
+	for i := range msgs {
+		backingMsgs[i] = message.KafkaMessage{
+			Topic:     msgs[i].Topic,
+			Headers:   msgs[i].Headers,
+			Key:       msgs[i].Key,
+			Value:     msgs[i].Value,
+			EventTime: msgs[i].Time,
+		}
+		backingItems[i].Message = &backingMsgs[i]
+		items[i] = &backingItems[i]
 	}
+	return items
+}
+
+func extractActiveMessages(items []*gKafka.BatchItem) (msgs []kafka.Message, skipped int) {
+	msgs = make([]kafka.Message, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		if item.IsSkipped {
+			skipped++
+			continue
+		}
+		if item.Message == nil {
+			continue
+		}
+		msgs = append(msgs, kafka.Message{
+			Topic:   item.Message.Topic,
+			Headers: item.Message.Headers,
+			Key:     item.Message.Key,
+			Value:   item.Message.Value,
+			Time:    item.Message.EventTime,
+		})
+	}
+	return msgs, skipped
+}
+
+func buildProduceChunks(msgs []kafka.Message, maxCount int, maxBytes int64) []pendingChunk {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var chunks []pendingChunk
+	start := 0
+	var curBytes int64
+	for i := range msgs {
+		msgBytes := messageSize(msgs[i])
+		exceedCount := maxCount > 0 && i-start >= maxCount
+		exceedBytes := maxBytes > 0 && nextBatchBytes(curBytes, msgBytes) > maxBytes
+		if i > start && (exceedCount || exceedBytes) {
+			chunks = append(chunks, pendingChunk{msgs: msgs[start:i], bytes: curBytes})
+			start = i
+			curBytes = 0
+		}
+		curBytes = nextBatchBytes(curBytes, msgBytes)
+	}
+	chunks = append(chunks, pendingChunk{msgs: msgs[start:], bytes: curBytes})
+	for i, j := 0, len(chunks)-1; i < j; i, j = i+1, j-1 {
+		chunks[i], chunks[j] = chunks[j], chunks[i]
+	}
+	return chunks
+}
+
+func (b *Batch) runBeforeProduce(
+	reqCtx context.Context,
+	msgs []kafka.Message,
+) (*gKafka.SinkResponseHandlerProduceContext, []kafka.Message, bool) {
+	produceCtx := &gKafka.SinkResponseHandlerProduceContext{
+		Context:    reqCtx,
+		BatchItems: buildBatchItems(msgs),
+	}
+	b.sinkResponseHandler.OnBeforeProduce(produceCtx)
+	if reqCtx.Err() != nil {
+		return produceCtx, nil, true
+	}
+	activeMsgs, skipped := extractActiveMessages(produceCtx.BatchItems)
+	if skipped > 0 {
+		b.messageSkippedTotal.Add(uint64(skipped))
+	}
+	return produceCtx, activeMsgs, false
+}
+
+func (b *Batch) writeProduceChunks(reqCtx context.Context, stack []pendingChunk, eventTime time.Time) bool {
 	w, releaseWriter := b.acquireWriter()
 	if w == nil {
-		if b.requestContext().Err() != nil {
+		if reqCtx.Err() != nil {
 			return true
 		}
 		panic(errors.New("batch producer writer is nil"))
@@ -1299,13 +1383,11 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 	b.batchInFlight.Add(1)
 	defer b.batchInFlight.Add(-1)
 
-	stack := []pendingChunk{{msgs: msgs, bytes: estBytes}}
 	for len(stack) > 0 {
 		top := stack[len(stack)-1]
 		stack[len(stack)-1] = pendingChunk{}
 		stack = stack[:len(stack)-1]
 
-		reqCtx := b.requestContext()
 		if reqCtx.Err() != nil {
 			return true
 		}
@@ -1324,6 +1406,9 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 			b.recordUniformOrMixedBatchStats(top.msgs, top.bytes, true)
 			if b.sinkResponseHandler != nil {
 				b.handleResponseSuccess(reqCtx, top.msgs)
+				if reqCtx.Err() != nil {
+					return true
+				}
 			}
 			continue
 		}
@@ -1335,6 +1420,43 @@ func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime 
 	}
 
 	b.recordProcessLatency(eventTime)
+	return false
+}
+
+func (b *Batch) executeMessages(msgs []kafka.Message, estBytes int64, eventTime time.Time) bool {
+	reqCtx := b.requestContext()
+	if reqCtx.Err() != nil {
+		return true
+	}
+
+	var produceCtx *gKafka.SinkResponseHandlerProduceContext
+	var stack []pendingChunk
+	if b.sinkResponseHandler != nil {
+		var activeMsgs []kafka.Message
+		var canceled bool
+		produceCtx, activeMsgs, canceled = b.runBeforeProduce(reqCtx, msgs)
+		if canceled {
+			return true
+		}
+		if len(activeMsgs) == 0 {
+			b.sinkResponseHandler.OnAfterProduce(produceCtx)
+			return reqCtx.Err() != nil
+		}
+		stack = buildProduceChunks(activeMsgs, b.batchLimit, b.batchBytes)
+	} else {
+		stack = []pendingChunk{{msgs: msgs, bytes: estBytes}}
+	}
+
+	if b.writeProduceChunks(reqCtx, stack, eventTime) {
+		return true
+	}
+
+	if b.sinkResponseHandler != nil {
+		b.sinkResponseHandler.OnAfterProduce(produceCtx)
+		if reqCtx.Err() != nil {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1372,6 +1494,9 @@ func (b *Batch) handleResponseError(ctx context.Context, msgs []kafka.Message, e
 
 func (b *Batch) handleResponseSuccess(ctx context.Context, msgs []kafka.Message) {
 	for _, msg := range msgs {
+		if ctx.Err() != nil {
+			return
+		}
 		b.sinkResponseHandler.OnSuccess(&gKafka.SinkResponseHandlerContext{
 			Context: ctx,
 			Message: convertKafkaMessage(msg),

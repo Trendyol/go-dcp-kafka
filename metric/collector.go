@@ -28,6 +28,7 @@ type Collector struct {
 	batchSplitTotal              *prometheus.Desc
 	produceErrorTotal            *prometheus.Desc
 	eventSkippedTotal            *prometheus.Desc
+	messageSkippedTotal          *prometheus.Desc
 	pipelineSlotWaitTotal        *prometheus.Desc
 	pipelineKeyConflictWaitTotal *prometheus.Desc
 	rejectionLogTotal            *prometheus.Desc
@@ -57,6 +58,7 @@ func (s *Collector) Describe(ch chan<- *prometheus.Desc) {
 		s.batchSplitTotal,
 		s.produceErrorTotal,
 		s.eventSkippedTotal,
+		s.messageSkippedTotal,
 		s.pipelineSlotWaitTotal,
 		s.pipelineKeyConflictWaitTotal,
 		s.rejectionLogTotal,
@@ -147,6 +149,7 @@ func (s *Collector) Collect(ch chan<- prometheus.Metric) {
 	emitConstMetric(ch, s.produceErrorTotal, prometheus.CounterValue, float64(snap.ErrorOtherTotal), "other")
 
 	emitConstMetric(ch, s.eventSkippedTotal, prometheus.CounterValue, float64(snap.EventSkippedTotal))
+	emitConstMetric(ch, s.messageSkippedTotal, prometheus.CounterValue, float64(snap.MessageSkippedTotal))
 
 	emitConstMetric(ch, s.pipelineSlotWaitTotal, prometheus.CounterValue, float64(snap.PipelineSlotWaitTotal))
 	emitConstMetric(ch, s.pipelineKeyConflictWaitTotal, prometheus.CounterValue, float64(snap.PipelineKeyConflictWaitTotal))
@@ -261,6 +264,11 @@ func (s *Collector) initCounterDescs() {
 		"kafka_connector_event_skipped",
 		"total",
 		"Total DCP events discarded by the mapper or with an unknown event kind.",
+	)
+	s.messageSkippedTotal = newDesc(
+		"kafka_connector_message_skipped",
+		"total",
+		"Total Kafka messages skipped by SinkResponseHandler.OnBeforeProduce.",
 	)
 	s.pipelineSlotWaitTotal = newDesc(
 		"kafka_connector_pipeline_slot_wait",

@@ -14,7 +14,7 @@ Migrating from Java `kafka-connect-couchbase` without a full refeed? See the [mi
 * **Full DCP event support**: mutations, deletions (with body bytes when present), expirations, and multi-scope mappings (`scope.collection` or `collection`).
 * **Compression & security**: `Gzip`, `Snappy`, `Lz4`, `Zstd`, TLS/mTLS (TLS 1.2+, strict PEM validation), SCRAM-SHA-256/512, redacted logs, and safe YAML `${ENV_VAR}` expansion.
 * **Checkpoint metadata backends**: `couchbase`, `kafka` (compacted topic), `connect` (Java Kafka Connect wire-compatible `connect-offsets`), `file`, or custom (`SetMetadata` / `SetMetadataFunc`).
-* **Resilience**: `SinkResponseHandler` + built-in dead-letter `RejectionLogSinkResponseHandler`, automatic batch bisection on `MessageSizeTooLarge`, and 15s bounded shutdown drain.
+* **Resilience**: `SinkResponseHandler` (with concurrent `OnBeforeProduce`/`OnAfterProduce` batch hooks + per-item `MarkSkipped()`), built-in dead-letter `RejectionLogSinkResponseHandler`, automatic batch bisection on `MessageSizeTooLarge`, and 15s bounded shutdown drain.
 * **Horizontal scaling & observability**: all `go-dcp` membership algorithms plus Prometheus metrics on `/metrics`.
 
 ## Benchmarks
@@ -119,7 +119,7 @@ See [go-dcp configuration](https://github.com/Trendyol/go-dcp#configuration) for
 All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-metrics)) and `prometheus.DefaultGatherer` are exposed automatically on `/metrics`. See [example/grafana](example/grafana) for dashboards.
 
 <details>
-<summary>Show all 22 connector metrics</summary>
+<summary>Show all 23 connector metrics</summary>
 
 | Metric | Type | Labels | Description |
 |:---|:---|:---|:---|
@@ -139,6 +139,7 @@ All `go-dcp` metrics ([reference](https://github.com/Trendyol/go-dcp#exposed-met
 | `cbgo_kafka_connector_batch_split_total` | Counter | — | Bisection splits after `MessageSizeTooLarge`. |
 | `cbgo_kafka_connector_produce_error_total` | Counter | `reason` | Failed produce attempts by error category. |
 | `cbgo_kafka_connector_event_skipped_total` | Counter | — | Events discarded by mapper or unknown kind. |
+| `cbgo_kafka_connector_message_skipped_total` | Counter | — | Messages skipped by `SinkResponseHandler.OnBeforeProduce`. |
 | `cbgo_kafka_connector_pipeline_slot_wait_total` | Counter | — | Pipeline waits for a free flush slot. |
 | `cbgo_kafka_connector_pipeline_key_conflict_wait_total` | Counter | — | Pipeline waits on a `(topic, key)` conflict. |
 | `cbgo_kafka_connector_rejection_log_total` | Counter | `result` | Dead-letter records (`success`, `error`). |

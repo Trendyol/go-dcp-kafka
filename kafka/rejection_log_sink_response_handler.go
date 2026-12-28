@@ -95,6 +95,12 @@ func (r *RejectionLogSinkResponseHandler) OnInit(ctx *SinkResponseHandlerInitCon
 func (r *RejectionLogSinkResponseHandler) OnSuccess(_ *SinkResponseHandlerContext) {
 }
 
+func (r *RejectionLogSinkResponseHandler) OnBeforeProduce(_ *SinkResponseHandlerProduceContext) {
+}
+
+func (r *RejectionLogSinkResponseHandler) OnAfterProduce(_ *SinkResponseHandlerProduceContext) {
+}
+
 func extractShutdownSentinel(err error) error {
 	if err == nil {
 		return nil
