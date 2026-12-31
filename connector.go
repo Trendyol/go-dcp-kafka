@@ -10,7 +10,6 @@ import (
 	"maps"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -300,6 +299,13 @@ func (c *connector) mapBatchItem(item *models.BatchItem) (time.Time, []sKafka.Me
 	return item.EventTime, c.toSegmentioMessages(item.ScopeName, item.CollectionName, item.EventTime, mapped)
 }
 
+func (c *connector) mapParallel(batch *models.Batch) [][]sKafka.Message {
+	return models.MapBatch(batch, 0, func(_ int, item *models.BatchItem) []sKafka.Message {
+		_, actions := c.mapBatchItem(item)
+		return actions
+	})
+}
+
 func (c *connector) handleBatch(batch *models.Batch) error {
 	if batch == nil || len(batch.Items) == 0 || c.producer.IsClosed() {
 		return nil
@@ -313,10 +319,7 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 		}
 		// Pass an isolated view so batchMapper cannot break batch.Ack via reslicing,
 		// in-place item mutation, or premature Ack/Commit calls.
-		view := &models.Batch{
-			Items: slices.Clone(origItems),
-			Bytes: batch.Bytes,
-		}
+		view := batch.View()
 		mapStart := time.Now()
 		var mapDur time.Duration
 		mapRecorded := false
@@ -350,6 +353,21 @@ func (c *connector) handleBatch(batch *models.Batch) error {
 			batch.Ack,
 			batch.Commit,
 		)
+		return nil
+	}
+
+	if batch.Workers() > 1 && len(origItems) > 1 {
+		start := time.Now()
+		mapped := c.mapParallel(batch)
+		c.producer.RecordMapperDuration(time.Since(start))
+		c.producer.ProcessBatch(len(origItems), func(i int) (time.Time, []sKafka.Message) {
+			item := &origItems[i]
+			if len(mapped[i]) == 0 {
+				skipped++
+			}
+			return item.EventTime, mapped[i]
+		}, batch.Ack, batch.Commit)
+		c.producer.RecordSkippedEvents(skipped)
 		return nil
 	}
 
